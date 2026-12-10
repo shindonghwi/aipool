@@ -49,15 +49,29 @@ async function readDistribute(configPath) {
 }
 
 test('distribute with no argument reports the current state', async () => {
-  const configPath = await writeConfig();
+  const configPath = await writeConfig(false);
   const res = await runCli(configPath, ['distribute']);
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /Session distribution: off/);
   assert.doesNotMatch(res.stdout + res.stderr, /ReferenceError/);
 });
 
-test('distribute on writes the setting', async () => {
+test('a config that does not mention distribution has it on', async () => {
   const configPath = await writeConfig();
+  const res = await runCli(configPath, ['distribute']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /Session distribution: even/);
+});
+
+test('distribute off is written into a config that did not mention it', async () => {
+  const configPath = await writeConfig();
+  const res = await runCli(configPath, ['distribute', 'off']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(await readDistribute(configPath), false);
+});
+
+test('distribute on writes the setting', async () => {
+  const configPath = await writeConfig(false);
   const res = await runCli(configPath, ['distribute', 'on']);
   assert.equal(res.code, 0, res.stderr);
   assert.equal(await readDistribute(configPath), true);

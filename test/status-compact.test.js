@@ -117,6 +117,37 @@ test('money, a broken account and a stale probe land under Needs attention', () 
   assert.match(rowOf(out, 'err'), /error/);
 });
 
+test('an OAuth usage denial shows an access check instead of idle readiness or fresh zero usage', () => {
+  const s = status({ probe: { accounts: [{ name: 'c@example.com', status: 'error', error: 'HTTP 403: OAuth authentication is currently not allowed for this organization.' }] } });
+  s.accounts[3].quota.unified7d = 0;
+  const before = JSON.stringify(s);
+  const out = render(s);
+  assert.match(rowOf(out, 'c'), /subscription\/access check needed/);
+  assert.doesNotMatch(rowOf(out, 'c'), /ready|expired|ended/);
+  assert.match(cardOf(out, 'c'), /Usage refresh failed · figures below are last known/);
+  assert.match(out, /● 1 of 4 accounts available/);
+  // Only a and b contribute: c's unrefreshable 0% must not lower the average.
+  assert.match(out, /Fleet weekly \[█+░+\] 67% used · average of 2 enabled accounts/);
+  assert.match(out, /check Claude subscription and organization OAuth settings/);
+  assert.equal(JSON.stringify(s), before, 'display must not alter account routing state');
+
+  s.probe.accounts[0].status = 'running';
+  assert.match(rowOf(render(s), 'c'), /subscription\/access check needed/, 'keep the warning until the refresh finishes');
+  s.probe.accounts[0] = { name: 'c@example.com', status: 'ok', error: null };
+  assert.match(rowOf(render(s), 'c'), /ready/);
+  assert.match(render(s), /● 2 of 4 accounts available/);
+});
+
+test('a usage denial keeps active sessions visible without diagnosing a subscription expiry', () => {
+  const s = status({ probe: { accounts: [{ name: 'b@example.com', status: 'error', error: 'HTTP 403: Forbidden' }] } });
+  assert.match(rowOf(render(s), 'b'), /in use · 2 active · subscription\/access check needed/);
+  s.probe.accounts[0].error = 'HTTP 500: temporary server error';
+  assert.doesNotMatch(render(s), /subscription\/access check needed/);
+  s.probe.accounts[0].error = 'HTTP 403: Forbidden';
+  s.accounts[2].disabled = true;
+  assert.match(rowOf(render(s), 'b'), /disabled/);
+});
+
 test('configured routes and blocked models are still shown', () => {
   const out = render(status({
     blockedModels: ['*fable*'],
@@ -156,12 +187,13 @@ test('a pool with both providers lists each under its own heading', () => {
   const out = render(s);
   assert.match(out, /^Claude · 2 of 4 available$/m);
   assert.match(out, /^Codex · 1 of 2 available$/m);
-  assert.match(out, /up 5m\n\nClaude · /, 'the first heading is set off from the header');
+  assert.match(out, /up 5m\n\nNow using\n(?: {2}.*\n)+\nClaude · /, 'the first heading is set off from what is above it');
   const claude = out.indexOf('\nClaude'), codex = out.indexOf('\nCodex');
   assert.ok(claude > 0 && codex > claude, out);
   // Each account sits under its own provider, in the usual most-useful order.
+  // Looked for from the first heading on: the block above it names accounts too.
   for (const n of ['b', 'c', 'a', 'off']) {
-    const at = out.indexOf(`${n}@example.com `);
+    const at = out.indexOf(`${n}@example.com `, claude);
     assert.ok(at > claude && at < codex, `${n} under Claude:\n${out}`);
   }
   assert.ok(out.indexOf('b@example.com (codex)') > codex);
@@ -231,4 +263,155 @@ test('a Codex account that reports no 5h window draws no 5h bar', () => {
   assert.match(cardOf(out, 'both'), /5h {6}\[.*\]  30%/);
   // A Claude account without a 5h reading still says it has none yet.
   assert.match(cardOf(out, 'off'), /5h {6}\[·{30}\] {4}–  no reading yet/);
+});
+
+// ── Now using: the account each platform is on ───────────────────────────────
+//
+// The cards mark the current account with a dot and a state, among every other
+// account's, and the state reads "in use" only while a session runs. The block
+// under the header names it outright, one row per platform.
+
+// The rows of the block, as `label -> rest of the line`.
+const nowUsing = out => {
+  const all = out.split('\n');
+  const start = all.indexOf('Now using');
+  if (start < 0) return null;
+  const rows = {};
+  for (let i = start + 1; i < all.length && all[i].startsWith('  '); i++) {
+    const [, label, rest] = all[i].match(/^ {2}(\S+) +(.*)$/);
+    rows[label] = rest;
+  }
+  return rows;
+};
+const renderWith = (s, agy = null) => renderStatusCompact(s, { color: false, now: NOW, agy });
+
+function bothPlatforms(overrides = {}) {
+  return status({
+    currentAccount: 'c@example.com',
+    currentAccounts: { anthropic: 'c@example.com', codex: 'x@example.com (codex)' },
+    sessions: { active: 0, known: 3, mode: 'off' },
+    accounts: [
+      { name: 'b@example.com', type: 'oauth', quota: { unified7d: 0.34 } },
+      { name: 'c@example.com', type: 'oauth', quota: { unified7d: 0.8 } },
+      { name: 'w@example.com (codex)', type: 'oauth', provider: 'codex', quota: { unified7d: 0.1 } },
+      { name: 'x@example.com (codex)', type: 'oauth', provider: 'codex', quota: { unified7d: 0.2 } },
+    ],
+    ...overrides,
+  });
+}
+
+test('each platform names the account it is on, right under the header', () => {
+  const out = renderWith(bothPlatforms());
+  assert.deepEqual(nowUsing(out), { Claude: 'c@example.com', Codex: 'x@example.com (codex)' });
+  assert.match(out, /up 5m\n\nNow using\n/);
+});
+
+test('the current account is named even with nothing running on it', () => {
+  // Every card reads "ready" here, so the cards alone do not say which one.
+  const out = renderWith(bothPlatforms());
+  assert.match(rowOf(out, 'c'), /ready$/);
+  assert.equal(nowUsing(out).Claude, 'c@example.com');
+});
+
+test('under adaptive distribution the accounts carrying sessions are named, busiest first', () => {
+  const s = bothPlatforms({ sessions: { active: 5, known: 5, mode: 'adaptive' } });
+  s.accounts[0].sessions = 1;
+  s.accounts[1].sessions = 4;
+  const rows = nowUsing(renderWith(s));
+  assert.equal(rows.Claude, 'c@example.com 4 · b@example.com 1');
+  // Nothing is running on Codex, so its cursor is the only answer there is.
+  assert.equal(rows.Codex, 'x@example.com (codex)');
+});
+
+test('even distribution names the accounts carrying sessions as well', () => {
+  // Neither picker moves the cursor, so in either mode it is not where the work is.
+  const s = bothPlatforms({ sessions: { active: 3, known: 3, mode: 'even' } });
+  s.accounts[0].sessions = 3;
+  const rows = nowUsing(renderWith(s));
+  assert.equal(rows.Claude, 'b@example.com 3', 'not c, where the cursor sits');
+  assert.equal(rows.Codex, 'x@example.com (codex)');
+});
+
+test('with sessions distributed, a cursor parked on an account that cannot serve reads as idle', () => {
+  // Nothing routes through the cursor here, so nothing moves it off an account
+  // that has since broken. It is not what the platform is on.
+  for (const broken of [{ status: 'error' }, { disabled: true }, { unavailable: 'weekly' }]) {
+    const s = bothPlatforms({ sessions: { active: 0, known: 3, mode: 'even' } });
+    Object.assign(s.accounts[1], broken);
+    assert.equal(nowUsing(renderWith(s)).Claude, 'idle', JSON.stringify(broken));
+  }
+  // Once something runs, the accounts running it are named whatever the cursor says.
+  const busy = bothPlatforms({ sessions: { active: 2, known: 3, mode: 'even' } });
+  busy.accounts[1].status = 'error';
+  busy.accounts[0].sessions = 2;
+  assert.equal(nowUsing(renderWith(busy)).Claude, 'b@example.com 2');
+  // With distribution off the cursor is where the next request goes, and stays named.
+  const off = bothPlatforms();
+  off.accounts[1].status = 'error';
+  assert.equal(nowUsing(renderWith(off)).Claude, 'c@example.com');
+});
+
+test('a platform nothing can serve says none', () => {
+  const s = bothPlatforms({ currentAccounts: { anthropic: 'c@example.com', codex: null } });
+  assert.equal(nowUsing(renderWith(s)).Codex, 'none');
+});
+
+test('a server that reports one cursor for the whole pool names only the platform it belongs to', () => {
+  // No `currentAccounts`: the one cursor is Claude's, and says nothing of Codex.
+  const s = bothPlatforms({ currentAccounts: undefined });
+  assert.deepEqual(nowUsing(renderWith(s)), { Claude: 'c@example.com' });
+});
+
+test('Antigravity is listed with the account its CLI last reported', () => {
+  const agy = { email: 'g@example.com', quota: {}, observedAt: NOW - 60_000 };
+  assert.equal(nowUsing(renderWith(bothPlatforms(), agy)).Antigravity, 'g@example.com  observed');
+  const old = { ...agy, observedAt: NOW - 3600_000 };
+  assert.equal(nowUsing(renderWith(bothPlatforms(), old)).Antigravity, 'g@example.com  last observed');
+});
+
+test('a single-platform pool still names its account', () => {
+  const s = status({ sessions: { active: 2, known: 3, mode: 'off' } });
+  assert.deepEqual(nowUsing(renderWith(s)), { Claude: 'b@example.com' });
+});
+
+test('with no accounts and no Antigravity reading there is no block', () => {
+  assert.equal(nowUsing(renderWith(status({ accounts: [], currentAccount: undefined }))), null);
+});
+
+// ── Artifacts: the one account they are published under ──────────────────────
+//
+// Not a platform's current account: an artifact belongs to whoever published
+// it, so it goes to one fixed account while rotation moves the rest. The row
+// says which account, and whether that is the default or one that was set.
+
+const withArtifacts = artifacts => renderWith(bothPlatforms({ artifacts }));
+
+test('by default artifacts go to the Claude Code login, named when the server has seen it', () => {
+  const out = withArtifacts({ account: null, setting: null, problem: null, logins: [{ name: 'c@example.com' }] });
+  assert.equal(nowUsing(out).Artifacts, 'c@example.com  default: Claude Code login · change: aipool artifacts NAME');
+});
+
+test('before any client has been seen the default is still stated', () => {
+  const out = withArtifacts({ account: null, setting: null, problem: null, logins: [] });
+  assert.equal(nowUsing(out).Artifacts, 'Claude Code login  default · not seen yet · change: aipool artifacts NAME');
+});
+
+test('a login that is not a pool account is said to be outside it', () => {
+  const out = withArtifacts({ account: null, setting: null, problem: null, logins: [{ name: null }] });
+  assert.match(nowUsing(out).Artifacts, /^an account outside this pool {2}default: Claude Code login/);
+});
+
+test('an account set for artifacts is shown as set, with the way back', () => {
+  const out = withArtifacts({ account: 'b@example.com', setting: 'b@example.com', problem: null, logins: [{ name: 'c@example.com' }] });
+  assert.equal(nowUsing(out).Artifacts, 'b@example.com  set · undo: aipool artifacts reset');
+});
+
+test('a setting the server cannot use shows where artifacts really go, and why', () => {
+  const out = withArtifacts({ account: null, setting: 'gone@example.com', problem: 'is not an account in this pool', logins: [{ name: 'c@example.com' }] });
+  assert.match(nowUsing(out).Artifacts, /^c@example\.com {2}default: Claude Code login/);
+  assert.match(out, /Needs attention\n(?: {2}.*\n)* {2}artifacts: "gone@example\.com" is not an account in this pool, so the Claude Code login is used — set another: aipool artifacts NAME \| reset/);
+});
+
+test('a server that does not report artifacts gets no row rather than a guess', () => {
+  assert.equal('Artifacts' in nowUsing(renderWith(bothPlatforms())), false);
 });

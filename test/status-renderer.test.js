@@ -46,6 +46,21 @@ test('on-demand refresh results stay visible when the background schedule is off
   assert.match(renderStatus(status, { color: false, now }), /Probe\s+error 2m ago, 42ms, HTTP 429/);
 });
 
+test('verbose status calls denied OAuth usage unverified and labels the retained figures', () => {
+  const status = sampleStatus();
+  status.accounts[0].quota.unified7dFable = 0;
+  status.probe.accounts[0].status = 'error';
+  status.probe.accounts[0].error = 'HTTP 403: OAuth authentication is currently not allowed for this organization.';
+  const output = renderStatus(status, { color: false, now });
+  assert.match(output, /subscription\/access check needed/);
+  assert.match(output, /Quota\s+usage refresh failed · figures below are last known/);
+  assert.match(output, /Models\s+access unverified/);
+  assert.doesNotMatch(output, /Opus ✓|Fable ✓|subscription expired/);
+  status.probe.accounts[0].status = 'ok';
+  status.probe.accounts[0].error = null;
+  assert.match(renderStatus(status, { color: false, now }), /Models\s+Opus ✓/);
+});
+
 test('renderStatus shows an OAuth entitlement cooldown separately from account status', () => {
   const status = sampleStatus();
   status.accounts[0].entitlementDeniedUntil = new Date(now + 4 * 60_000).toISOString();
@@ -458,11 +473,10 @@ test('an invalid override (array, #425 hazard class) is refused, not shown', () 
 
 // ── The Active/Serving row under session distribution ───────────────────────
 //
-// `currentAccount` is the rotation cursor. Under ADAPTIVE distribution the
-// picker never moves it, so it names where a SESSION-LESS request would go —
-// not what is serving. Reporting it as "Active" pointed at one account while
-// several were running. Even distribution still walks from the cursor, so it
-// keeps the plain Active row.
+// `currentAccount` is the rotation cursor. Under session distribution, even or
+// adaptive, the picker places each conversation itself and never moves it, so
+// it is not what is serving. Reporting it as "Active" pointed at one account
+// while others were running.
 
 function distributedStatus(mode) {
   return {
@@ -508,12 +522,20 @@ test('distributing but idle: says so rather than implying the cursor is serving'
   assert.match(out, /^Serving {6}idle cursor a$/m);
 });
 
-test('even mode keeps the Active row and the cursor marker', () => {
+test('even mode follows the sessions too: its picker does not move the cursor either', () => {
   const out = renderStatus(distributedStatus('even'), { color: false, now });
-  assert.match(out, /^Active {7}a$/m);
-  assert.doesNotMatch(out, /^Serving/m);
-  assert.match(out, /^> a \(oauth/m, 'the cursor is marked');
-  assert.match(out, /^ {2}b \(oauth/m, 'b carries sessions but is not the cursor');
+  assert.doesNotMatch(out, /^Active/m);
+  assert.match(out, /^Serving {6}b 9 · a 3 {2}cursor a$/m);
+  assert.match(out, /^> b \(oauth/m, 'b carries sessions and is NOT the cursor');
+  assert.match(out, /^ {2}c \(oauth/m, 'c carries none');
+});
+
+test('a server that reports only the boolean is read the same way', () => {
+  const s = distributedStatus('even');
+  delete s.sessions.mode;
+  assert.match(renderStatus(s, { color: false, now }), /^Serving {6}b 9 · a 3 {2}cursor a$/m);
+  s.sessions.distribute = false;
+  assert.match(renderStatus(s, { color: false, now }), /^Active {7}a$/m);
 });
 
 test('adaptive diagnostics name the next target, score weight, and family split', () => {
@@ -608,4 +630,48 @@ test('renderStatus names each account provider only in a mixed pool', () => {
   const output = renderStatus(status, { color: false, now });
   assert.match(output, /a \(Claude, oauth, prio 0\)/);
   assert.match(output, /b \(Codex, oauth, prio 1\)/);
+});
+
+// ── A pool serving more than one platform ───────────────────────────────────
+//
+// `currentAccount` is one slot, owned by whichever platform routed last. Each
+// platform has its own cursor (`currentAccounts`), so the Active row and the
+// `>` marker follow that: naming one account left the other platform's current
+// account looking idle.
+
+function twoPlatformStatus() {
+  return {
+    currentAccount: 'a',
+    currentAccounts: { anthropic: 'a', codex: 'y' },
+    switchThreshold: 0.98,
+    sessions: { active: 0, known: 0, distribute: false, mode: 'off' },
+    accounts: [
+      { name: 'a', type: 'oauth', priority: 0, status: 'active', quota: {}, usage: {} },
+      { name: 'b', type: 'oauth', priority: 0, status: 'active', quota: {}, usage: {} },
+      { name: 'x', type: 'oauth', provider: 'codex', priority: 0, status: 'active', quota: {}, usage: {} },
+      { name: 'y', type: 'oauth', provider: 'codex', priority: 0, status: 'active', quota: {}, usage: {} },
+    ],
+  };
+}
+
+test('a pool with both platforms names the active account of each', () => {
+  const out = renderStatus(twoPlatformStatus(), { color: false, now });
+  assert.match(out, /^Active {7}Claude a · Codex y$/m);
+});
+
+test('the marker follows each platform\'s own current account', () => {
+  const out = renderStatus(twoPlatformStatus(), { color: false, now });
+  assert.match(out, /^> a \(Claude, oauth/m);
+  assert.match(out, /^ {2}b \(Claude, oauth/m);
+  assert.match(out, /^ {2}x \(Codex, oauth/m);
+  assert.match(out, /^> y \(Codex, oauth/m, 'Codex has a current account of its own');
+});
+
+test('-v names the account artifacts are published under', () => {
+  const s = twoPlatformStatus();
+  assert.doesNotMatch(renderStatus(s, { color: false, now }), /^Artifacts/m, 'a server that does not report it gets no row');
+  s.artifacts = { account: null, setting: null, problem: null, logins: [{ name: 'a' }] };
+  assert.match(renderStatus(s, { color: false, now }), /^Artifacts {4}a \(default: Claude Code login · change: aipool artifacts NAME\)$/m);
+  s.artifacts = { account: 'b', setting: 'b', problem: null, logins: [] };
+  assert.match(renderStatus(s, { color: false, now }), /^Artifacts {4}b \(set · undo: aipool artifacts reset\)$/m);
 });

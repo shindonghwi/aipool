@@ -9,7 +9,8 @@ import { loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConf
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode } from './account-manager.js';
 import { validateAdaptiveConfig } from './adaptive-distribution.js';
-import { createProxyServer } from './server.js';
+import { createProxyServer, artifactAccountFor } from './server.js';
+import { ClientLogins, artifactStatus, canPublishArtifacts } from './artifact-account.js';
 import { importCredentials, loginOAuth, loginOAuthWithPastedCode, fetchProfile, refreshAccessToken, isTokenExpiringSoon } from './oauth.js';
 import {
   sameIdentity,
@@ -27,6 +28,7 @@ import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemo
 import { ensureAccountIds } from './account-id.js';
 import * as alias from './alias.js';
 import { peerCommand, startWaiterSweeps } from './peer.js';
+import { retryCommand } from './claude-retry.js';
 import { ensureCerts, mitmHosts } from './mitm.js';
 import { Prober } from './prober.js';
 import { Warmer } from './warmer.js';
@@ -51,8 +53,11 @@ import { startEventLoopMonitor } from './event-loop-monitor.js';
 import {
   ConfigOpError,
   DISTRIBUTE_MODES,
+  distributeSetting,
+  expiryRoutingSetting,
   removeRoute,
   setBucketThresholds,
+  setArtifactAccount,
   setDistribution,
   setExpiryRouting,
   setProbeSeconds,
@@ -99,6 +104,12 @@ const CREDITS_USAGE = [
   'Without an account name, applies to every Codex account. The setting stays',
   'until you change it, including across weekly resets and server restarts.',
   'Free limit resets are only reported; aipool never redeems them.',
+].join('\n');
+
+const ARTIFACTS_USAGE = [
+  'Usage: aipool artifacts            (show which account artifacts are published under)',
+  '       aipool artifacts <account>  (publish them under this pool account)',
+  '       aipool artifacts reset      (back to the default: the account Claude Code is logged in to)',
 ].join('\n');
 
 const DISTRIBUTE_USAGE = 'Usage: aipool distribute <on|off|adaptive>';
@@ -173,6 +184,9 @@ switch (command) {
   case 'peer':
     process.exit(await peerCommand(args.slice(1)));
     break;
+  case 'retry':
+    process.exit(retryCommand(args.slice(1)));
+    break;
   case 'service':
     await serviceCommand();
     process.exit(0);
@@ -195,6 +209,10 @@ switch (command) {
     break;
   case 'credits':
     await creditsCommand();
+    process.exit(0);
+    break;
+  case 'artifacts':
+    await artifactsCommand();
     process.exit(0);
     break;
   case 'distribute':
@@ -311,7 +329,7 @@ async function serverCommand() {
     console.error(`[AIPool] Bad adaptiveDistribution setting in ${getConfigPath()}: ${err.message}`);
     process.exit(1);
   }
-  const accountManager = new AccountManager(accounts, threshold, { routes: config.routes, ramp: config.stormRamp, distributeSessions: config.distributeSessions, expiryRouting: config.expiryRouting, adaptive });
+  const accountManager = new AccountManager(accounts, threshold, { routes: config.routes, ramp: config.stormRamp, distributeSessions: distributeSetting(config), expiryRouting: expiryRoutingSetting(config), adaptive });
   // Names the activity log's session column from Claude Code's own on-disk
   // session titles. Built whether or not the TUI runs, so a reload has one
   // object to reconfigure.
@@ -456,9 +474,11 @@ async function serverCommand() {
     // Pick up a distributeSessions change (hand edit or another writer) the same
     // way routes, sx, probe and warmup are picked up below.
     // Not coerced to a boolean: 'adaptive' is a third mode, and !! would flatten
-    // it to plain even distribution on every config reload.
-    config.distributeSessions = diskConfig.distributeSessions ?? false;
-    accountManager.setDistributeSessions(config.distributeSessions);
+    // it to plain even distribution on every config reload. Nor filled in with
+    // the default: this object is what the server saves, and a default written
+    // back would turn "the config does not say" into a stated choice.
+    config.distributeSessions = diskConfig.distributeSessions;
+    accountManager.setDistributeSessions(distributeSetting(config));
     // Pick up a switchThreshold change the same way (aipool threshold, the
     // TUI settings screen, or a hand edit). thresholdFor() reads it off the
     // manager on every decision, so assigning it is the whole application —
@@ -469,7 +489,7 @@ async function serverCommand() {
     }
     // Pick up expiry-routing edits the same way, so the knob hot-applies.
     config.expiryRouting = diskConfig.expiryRouting;
-    accountManager.setExpiryRouting(config.expiryRouting);
+    accountManager.setExpiryRouting(expiryRoutingSetting(config));
     config.sessionTitles = diskConfig.sessionTitles;
     sessionTitles.configure(config.sessionTitles);
     // Both are read per request off this object (server.js) and the TUI already
@@ -478,6 +498,9 @@ async function serverCommand() {
     // Read by `run`/`env` from disk, but the TUI settings screen shows it live.
     config.defaultClientMode = diskConfig.defaultClientMode === 'base-url' ? 'base-url' : 'mitm';
     config.blockedModels = Array.isArray(diskConfig.blockedModels) ? diskConfig.blockedModels : [];
+    // Read per request (server.js), so this is all `aipool artifacts` needs.
+    if (diskConfig.artifactAccount) config.artifactAccount = diskConfig.artifactAccount;
+    else delete config.artifactAccount;
     // Apply an sx.org key/mode change made on disk (e.g. via POST /aipool/reload).
     const diskSxKey = diskConfig.sx?.apiKey || null;
     const diskSxMode = diskConfig.sx?.mode || 'always';
@@ -611,6 +634,13 @@ async function serverCommand() {
     process.on('exit', () => aStream.end());
   }
 
+  // Whose login each client holds, asked of upstream with the token the client
+  // itself sends on its own paths (see ClientLogins for why nothing else will
+  // do). Set here rather than in either hook block above: the TUI replaces
+  // `hooks` wholesale, and this one is not activity.
+  const clientLogins = new ClientLogins({ lookup: fetchProfile });
+  hooks.onClientCredential = (/** @type {unknown} */ authorization) => clientLogins.see(authorization);
+
   // Expose reload to the proxy's control endpoint (works with or without TUI).
   hooks.reload = reloadAccounts;
   hooks.persistAccounts = () => atomicConfigUpdate(mergeAccountsOnto);
@@ -623,6 +653,14 @@ async function serverCommand() {
     clients: clientUsage.export(),
     // Per-dimension usage (proxy.usageDimensions) — empty when unconfigured.
     usageDimensions: dimensionUsage.export(),
+    // Which account artifacts are published under: the pool account named for
+    // them, or else the login each client holds.
+    artifacts: artifactStatus({
+      setting: config.artifactAccount,
+      resolved: artifactAccountFor(config, accountManager),
+      accounts: accountManager.accounts,
+      logins: clientLogins.recent(),
+    }),
     server: {
       version: serverVersion,
       versionLabel,
@@ -1893,7 +1931,7 @@ async function expiryCommand() {
   const tolerance = typeof current.tolerance === 'number' ? current.tolerance : 1.5;
 
   if (arg === undefined) {
-    console.log(`Expiry routing: ${current.enabled === true ? 'on' : 'off'} (tolerance ${tolerance})`);
+    console.log(`Expiry routing: ${expiryRoutingSetting(config).enabled ? 'on' : 'off'} (tolerance ${tolerance})`);
     console.log('On: new sessions go to the account whose weekly quota would otherwise expire');
     console.log('unspent first — the most left per hour until its reset. Accounts within');
     console.log('`tolerance` times the best share the new sessions; sessions already running');
@@ -1964,7 +2002,7 @@ async function distributeCommand() {
   const arg = args[1];
   // The mode, not a boolean: `!!` would report "adaptive" as a plain "on" and,
   // worse, write `true` back over it on the next set.
-  const current = distributionMode(config.distributeSessions);
+  const current = distributionMode(distributeSetting(config));
 
   if (arg === undefined) {
     console.log(`Session distribution: ${current}`);
@@ -2304,6 +2342,75 @@ async function creditsCommand() {
   await notifyRunningServer(config);
 }
 
+// ── artifacts ───────────────────────────────────────────────
+
+// Which account artifacts are published under. One fixed account, never the
+// one rotation is on: the default is the account Claude Code itself is logged
+// in to, and this names a pool account to use instead.
+async function artifactsCommand() {
+  const config = await loadOrCreateConfig();
+  const sub = args[1] && !args[1].startsWith('--') ? args[1] : null;
+  const eligible = config.accounts.filter((/** @type {Record<string, any>} */ a) => canPublishArtifacts(a));
+
+  if (!sub || sub === 'status' || sub === 'show') {
+    // The running server knows two things the config does not: whether the
+    // account set still resolves, and who the clients are logged in as.
+    /** @type {Record<string, any>|null} */
+    let live = null;
+    try {
+      const res = await fetch(`http://localhost:${config.proxy.port}/aipool/status`, {
+        headers: { 'x-api-key': config.proxy.apiKey },
+        signal: AbortSignal.timeout(5_000),
+      });
+      live = (await res.json())?.artifacts || null;
+    } catch { /* server not running */ }
+    const setting = typeof config.artifactAccount === 'string' && config.artifactAccount ? config.artifactAccount : null;
+    if (setting) {
+      console.log(`Artifacts are published under "${setting}" (set).`);
+      if (live?.problem && live.setting === setting) {
+        console.log(`  But "${setting}" ${live.problem}, so they are going out under the Claude Code login instead.`);
+      }
+    } else {
+      const names = (live?.logins || []).map((/** @type {any} */ l) => l?.name || 'an account that is not in this pool');
+      console.log('Artifacts are published under the account Claude Code is logged in to (the default).');
+      if (names.length) console.log(`  Right now that is: ${[...new Set(names)].join(', ')}`);
+      else if (live) console.log('  The running server has not seen a Claude Code request yet, so it cannot name it.');
+    }
+    console.log('A link opens only in a browser signed in to that same account.');
+    if (eligible.length) {
+      console.log('\nAccounts you can set:');
+      for (const a of eligible) console.log(`  ${a.name}`);
+    }
+    console.log(`\n${ARTIFACTS_USAGE}`);
+    return;
+  }
+
+  if (sub === 'reset' || sub === 'default') {
+    const changed = setArtifactAccount(config, null);
+    if (changed) await saveConfig(config);
+    console.log('Artifacts are published under the account Claude Code is logged in to (the default).');
+    await notifyRunningServer(config);
+    return;
+  }
+
+  const account = resolveAccount(eligible, sub, argValue('--org'));
+  if (!account) {
+    // Said apart from "no such account": naming a Codex account or an API key
+    // is a different mistake from a typo, and has a different fix.
+    const other = matchAccounts(config.accounts, sub, argValue('--org'))[0];
+    console.error(other
+      ? `"${other.name}" cannot hold artifacts: only a Claude subscription login can.`
+      : `No account matches "${sub}".`);
+    if (eligible.length) console.error(`Accounts you can set: ${eligible.map((/** @type {any} */ a) => a.name).join(', ')}`);
+    process.exit(1);
+  }
+  const changed = applyOrExit(() => setArtifactAccount(config, account));
+  if (changed) await saveConfig(config);
+  console.log(`Artifacts are now published under "${account.name}".`);
+  console.log('Open their links in a browser signed in to that account. Ones already published stay where they are.');
+  await notifyRunningServer(config);
+}
+
 // ── enable / disable ────────────────────────────────────────
 
 async function setDisabledCommand(disabled) {
@@ -2386,15 +2493,19 @@ Commands:
                       (add <name> --match "<glob>" [--accounts "<name>"] [--bucket <b>])
   credits [on|off]    Codex: keep serving on purchased credits past the plan
                       limit (on), or stop there (off); no argument shows them
+  artifacts [NAME|reset]
+                      Which account artifacts are published under. Default: the
+                      account Claude Code is logged in to. NAME publishes them
+                      under that pool account instead; no argument shows it
   threshold [pct]     Utilization at which rotation leaves an account (1-100);
                       per bucket with 'unified7d=90', and '=default' drops one
   distribute [on|off|adaptive]
                       Spread new sessions across equal-priority accounts, each
-                      pinned to its own for cache reuse (off by default);
+                      pinned to its own for cache reuse (on by default);
                       'adaptive' spreads by remaining weekly credit and load
   expiry [on|off]     Send new sessions to the account whose weekly quota would
-                      expire unspent first (--tolerance N widens the band;
-                      no argument shows the current spend order)
+                      expire unspent first (on by default; --tolerance N widens
+                      the band; no argument shows the current spend order)
   probe [off|secs]    Opt-in background quota refresh for idle accounts
                       (off by default; reads usage endpoint, spends no quota)
   warmup [off|secs]   Opt-in: keep idle accounts' 5h timers running by sending
@@ -2408,6 +2519,9 @@ Commands:
                       wait | whoami | name <thread> <name> | install | uninstall |
                       sweep
                       ('install' adds the hook that wakes Claude sessions)
+  retry [on|off|status]
+                      Resume a Claude connection failure once per user request
+                      (opt-in; installs Claude Code hooks)
   api <path>          Call an API endpoint with account credentials
   update              Check npm for a newer aipool and install it
   version             Print the installed version

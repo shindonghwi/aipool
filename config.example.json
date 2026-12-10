@@ -15,12 +15,12 @@
   },
   "upstream": "https://api.anthropic.com",
   "switchThreshold": 0.98,
-  "distributeSessions": false,
+  "distributeSessions": true,
   "quotaProbeSeconds": 0,
   "autoUpdate": true,
   "skipPermissions": true,
   "expiryRouting": {
-    "enabled": false,
+    "enabled": true,
     "tolerance": 1.5,
     "preempt": true
   },

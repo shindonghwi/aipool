@@ -302,7 +302,8 @@ test('get_settings reads the tunable settings and nothing else', async () => {
     const reply = await callTool(port, 'get_settings');
     assert.deepEqual(reply.result.structuredContent, {
       switchThreshold: 0.9,
-      distribution: 'off',
+      // The config does not mention it, and unsaid is on.
+      distribution: 'even',
       quotaProbeSeconds: 300,
       warmupSeconds: 0,
       warmupSchedule: null,

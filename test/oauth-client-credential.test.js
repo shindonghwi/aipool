@@ -230,3 +230,107 @@ for (const [path, onWire] of [
     }
   });
 }
+
+// ── artifacts ────────────────────────────────────────────────────────────────
+//
+// An artifact belongs to the account whose token published it, and only that
+// account can open it. Claude Code and the browser the link is opened in are
+// both the client's own login, so a fleet token on these paths put each page
+// under whichever account the fleet was resting on: published as one account,
+// read back as the next ("artifact not found"), and opened by nobody. They
+// leave as the client, the same as the rest of its identity plane.
+
+for (const path of [
+  '/api/artifacts/mcp',
+  '/api/frame/artifacts?rel=mine&kind=page%2Cdocument&sort=last_viewed&limit=50',
+  '/api/frame/frames?rel=shared&limit=50',
+  '/api/frame/deploy/direct',
+  '/api/frame/types',
+  '/tc-acct/a/api/artifacts/mcp',
+]) {
+  test(`${path} keeps the client's own credential`, async () => {
+    const { server: upstream, port, seen } = await echoAuthUpstream();
+    const listener = createProxyRequestListener({ accountManager: fleetManager(), upstream: `http://127.0.0.1:${port}` });
+    const { server: proxy, port: proxyPort } = await listen(listener);
+    try {
+      assert.equal(await rawGet(proxyPort, path, { authorization: 'Bearer client-own-token' }), 200);
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].authorization, 'Bearer client-own-token',
+        'a fleet token was attached to an artifact request');
+      assert.equal(seen[0].url, path.replace('/tc-acct/a', ''));
+    } finally {
+      proxy.closeAllConnections?.(); proxy.close();
+      upstream.close();
+    }
+  });
+}
+
+test('a published artifact body reaches upstream unchanged, as the client', async () => {
+  const seen = [];
+  const { server: upstream, port } = await listen((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      seen.push({ authorization: req.headers.authorization, body: Buffer.concat(chunks).toString() });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"jsonrpc":"2.0","id":1,"result":{}}');
+    });
+  });
+  const listener = createProxyRequestListener({ accountManager: fleetManager(), upstream: `http://127.0.0.1:${port}` });
+  const { server: proxy, port: proxyPort } = await listen(listener);
+  // A user_id naming an account is what the inference path rewrites to match
+  // the injected token. Nothing is injected here, so nothing is rewritten.
+  const body = JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'publish_version', arguments: { title: 't', content: '<p>x</p>' } },
+    metadata: { user_id: '{"account_uuid":"11111111-1111-1111-1111-111111111111"}' },
+  });
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/api/artifacts/mcp`, {
+      method: 'POST', body,
+      headers: { authorization: 'Bearer client-own-token', 'content-type': 'application/json' },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), '{"jsonrpc":"2.0","id":1,"result":{}}');
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].authorization, 'Bearer client-own-token');
+    assert.equal(seen[0].body, body);
+  } finally {
+    proxy.closeAllConnections?.(); proxy.close();
+    upstream.close();
+  }
+});
+
+// The artifact listing answers 403 to every OAuth caller, by design, and Claude
+// Code falls back to another listing when it does. Under rotation that 403 was
+// read as the ACCOUNT being refused: the request was retried on the next
+// account, and the next, round the whole fleet, and the cursor stayed on the
+// last one tried. One listing moved every session to a different account.
+test('an artifact endpoint that answers 403 is the client\'s answer and moves no account', async () => {
+  const seen = [];
+  const { server: upstream, port } = await listen((req, res) => {
+    seen.push(req.headers.authorization || null);
+    res.writeHead(403, { 'content-type': 'text/plain' });
+    res.end('artifacts listing serves session-credential callers only');
+  });
+  const am = new AccountManager([
+    { name: 'a', type: 'oauth', accessToken: 'fleet-a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+    { name: 'b', type: 'oauth', accessToken: 'fleet-b', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+    { name: 'c', type: 'oauth', accessToken: 'fleet-c', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+  ], 0.98);
+  const before = am.currentIndex;
+  const listener = createProxyRequestListener({ accountManager: am, upstream: `http://127.0.0.1:${port}` });
+  const { server: proxy, port: proxyPort } = await listen(listener);
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/api/frame/artifacts?rel=mine`, {
+      headers: { authorization: 'Bearer client-own-token' },
+    });
+    assert.equal(res.status, 403, 'the client must see the endpoint\'s own answer');
+    assert.equal(await res.text(), 'artifacts listing serves session-credential callers only');
+    assert.deepEqual(seen, ['Bearer client-own-token'], 'the request was retried across the fleet');
+    assert.equal(am.currentIndex, before, 'an artifact request moved the fleet cursor');
+  } finally {
+    proxy.closeAllConnections?.(); proxy.close();
+    upstream.close();
+  }
+});

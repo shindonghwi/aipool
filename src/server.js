@@ -6,6 +6,7 @@ import { readdir, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensureCerts, createConnectHandler, mitmHosts } from './mitm.js';
 import { patchAccountUuid } from './account-uuid-rewrite.js';
+import { isArtifactPath, canPublishArtifacts } from './artifact-account.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { parseRequestModel, parseAdvisorModel } from './account-manager.js';
@@ -737,6 +738,9 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // client's own headers), so it is not a way to spend the fleet's quota,
       // but it is a way to reach the upstream on this host's address and
       // bandwidth. A deployment on a public hostname hands that to anyone.
+      // (One handshake does carry a pool account's credential: the artifact
+      // comment channel, when `artifactAccount` is set. It passes this gate
+      // like any other.)
       const auth = resolveUpgradeAuth(req, socket, config.proxy, boundHost());
       if (!auth.ok) {
         // Logged as well as answered: a WebSocket client discards the status
@@ -752,7 +756,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // path (req.tcClient): a handshake authenticated with a client key is
       // attributed to that client, or it is a channel the operator cannot see
       // under `clients` at all (#325).
-      relayUpgrade(req, socket, head, upstream, sx, { client: auth.client, clientUsage });
+      relayArtifactUpgrade(req, socket, head, upstream, sx, { config, accountManager, options: { client: auth.client, clientUsage } });
     } catch (err) {
       console.error(`[AIPool] WebSocket upgrade handler failed for ${safeLine(req?.url)}: ${err?.message || err}`);
       try { socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch { /* already gone */ }
@@ -993,7 +997,70 @@ export function relayHttpForward(req, res) {
 // different account than the one you're logged in as"), Remote Control binds to
 // the wrong account, and artifacts get published under it. Observed on a live
 // fleet; the whole prefix is the fix, not a growing allowlist of sub-paths.
-const CLIENT_CREDENTIAL_PATHS = ['/v1/code/', '/api/oauth/'];
+//
+// Artifacts (/api/artifacts/mcp, /api/frame/*) are the same plane. A page
+// belongs to the account whose token published it, and nobody else can open
+// it. With a fleet token on these paths every artifact landed on whichever
+// account the fleet was resting on that minute: a session published under one
+// account, read back under the next ("artifact not found"), and the link opened
+// in no browser the person was signed in to, because Claude Code and the
+// browser are both the client's own login. The comment channel
+// (/api/frame/sync, a WebSocket) has always gone out as the client, so one
+// artifact was also being written as one account and watched as another.
+//
+// It also kept the fleet moving. /api/frame/artifacts answers 403 to every
+// OAuth caller ("serves session-credential callers only") and Claude Code
+// expects that. The 403 handler in forwardRequest read it as the ACCOUNT being
+// refused, tried the next one, and so on round the fleet, leaving the cursor
+// on the last account it tried: one artifact listing moved every session to a
+// different account. On the fleet this was found on, the cursor moved three
+// times in two days for quota, then twenty times in one morning for listings.
+const CLIENT_CREDENTIAL_PATHS = ['/v1/code/', '/api/oauth/', '/api/artifacts/', '/api/frame/'];
+
+/**
+ * The pool account artifacts are published under, when the operator named one
+ * (`artifactAccount`; see artifact-account.js). `account` is null when none is
+ * set, and also when the one set cannot be used, with `problem` saying why:
+ * the request then goes out as the client's own login, as it does by default,
+ * and status reports the setting as broken. Refusing the request instead would
+ * turn a stale setting into every artifact call failing.
+ *
+ * Resolved per request, the way a pin is, so a reload that renames or removes
+ * the account takes effect on the next request.
+ *
+ * @param {Record<string, any>|null|undefined} config
+ * @param {Record<string, any>} accountManager
+ * @returns {{ account: Record<string, any>|null, problem: string|null }}
+ */
+export function artifactAccountFor(config, accountManager) {
+  const setting = config?.artifactAccount;
+  if (typeof setting !== 'string' || !setting.trim()) return { account: null, problem: null };
+  const index = resolveAccountPin(accountManager, setting);
+  const account = index == null ? null : accountManager.accounts?.[index];
+  if (!account) return { account: null, problem: 'is not an account in this pool' };
+  if (!canPublishArtifacts(account)) return { account: null, problem: 'is not a Claude subscription login' };
+  return { account, problem: null };
+}
+
+/**
+ * The `Authorization` an artifact request leaves with in place of the client's
+ * own, or null to leave the client's alone: null for any other path, and for
+ * an artifact one when no account is set for them.
+ *
+ * @param {string|undefined} url
+ * @param {Record<string, any>|null|undefined} config
+ * @param {Record<string, any>} accountManager
+ * @returns {Promise<{ account: Record<string, any>, authorization: string }|null>}
+ */
+export async function artifactAuthorization(url, config, accountManager) {
+  if (!isArtifactPath(classificationPath(url || ''))) return null;
+  const { account } = artifactAccountFor(config, accountManager);
+  if (!account) return null;
+  // The expiry check only. A token revoked before its time is caught by the
+  // 401 it draws (see relayStream's onStatus below).
+  try { await accountManager.ensureTokenFresh?.(account.index); } catch { /* sent as it is; upstream answers */ }
+  return { account, authorization: `Bearer ${account.credential}` };
+}
 
 // Claude Code's session id is a UUID, but other clients tag sessions too, so
 // the shape is a conservative charset rather than the UUID grammar: wide enough
@@ -1146,6 +1213,9 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // likewise account-bound: files uploaded from claude.ai belong to the
       // paired identity, so fetching them with a rotated token 403s and Claude
       // Code silently drops the image from the message.
+      // Artifacts (/api/artifacts/*, /api/frame/*) are owned by the account
+      // that publishes them, so they go out as the client too (see
+      // CLIENT_CREDENTIAL_PATHS).
       //
       // Below the pin strip, so this reads the path that will actually be sent,
       // and on its classification form: `/%61pi/oauth/…`, `/api/oauth%2fprofile`,
@@ -1161,7 +1231,29 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // moving past it would turn an unknown TC_ACCT pin on an identity-plane
       // request into a 404 that it does not return today.
       const classifiedPath = classificationPath(req.url);
-      if (CLIENT_CREDENTIAL_PATHS.some((p) => classifiedPath.startsWith(p))) { await relayStream(req, res, upstream, sx); return; }
+      if (CLIENT_CREDENTIAL_PATHS.some((p) => classifiedPath.startsWith(p))) {
+        // One fixed account either way: the client's own login, or the pool
+        // account the operator named for artifacts. Never the account rotation
+        // is on, and never retried on another: an artifact endpoint's 403 is
+        // its answer to the client, not a verdict on the account.
+        const as = await artifactAuthorization(req.url, config, accountManager);
+        if (clientGone(res)) return;
+        // Leaving as the client: this is the credential its artifacts are
+        // published with, so whoever holds the hook can find out whose it is
+        // (see ClientLogins). Never called with a pool account's token.
+        if (!as) hooks.onClientCredential?.(req.headers.authorization);
+        relayStream(req, res, upstream, sx, as && {
+          authorization: as.authorization,
+          // Upstream rejected the token while it still looked fresh here: it
+          // was revoked early. The answer is already on its way to the client,
+          // which retries a 401, so refresh now and the retry carries a token
+          // that works.
+          onStatus: (/** @type {number|undefined} */ status) => {
+            if (status === 401) /** @type {any} */ (accountManager).ensureTokenFresh?.(as.account.index, true)?.catch?.(() => {});
+          },
+        });
+        return;
+      }
 
       // MITM-mode pin. A CONNECT carrying `Proxy-Authorization: Basic <acct>:…`
       // has no URL to hang a `/tc-acct/` prefix on — the path inside the tunnel
@@ -1550,8 +1642,18 @@ function sxAgent(sx, targetHost) {
  * the upstream may withhold response headers for minutes between events. No
  * buffering, no timeout, no reconstruction — just pipe bytes both ways as they
  * arrive, exactly like a transparent proxy would.
+ *
+ * `as` replaces the client's `Authorization` with one fixed account's, for the
+ * artifact paths when the operator named an account for them (see
+ * artifactAuthorization); `as.onStatus` is told the upstream status.
+ *
+ * @param {any} req
+ * @param {any} res
+ * @param {string} upstream
+ * @param {any} sx
+ * @param {{ authorization: string, onStatus?: (status: number|undefined) => void }|null} [as]
  */
-function relayStream(req, res, upstream, sx) {
+function relayStream(req, res, upstream, sx, as = null) {
   const target = new URL(`${upstream}${req.url}`);
   /** @type {import('node:http').OutgoingHttpHeaders} */
   const headers = {};
@@ -1562,8 +1664,10 @@ function relayStream(req, res, upstream, sx) {
     // authenticated to THIS proxy, so relaying it would hand the operator's
     // proxy key to upstream.
     if (lk === 'x-api-key') continue;
+    if (as && lk === 'authorization') continue;
     headers[key] = value;
   }
+  if (as) headers.authorization = as.authorization;
 
   const useProxy = !!(sx?.useByDefault() && sx.isProvisioned());
   const agent = useProxy ? sxAgent(sx, target.hostname) : undefined;
@@ -1575,6 +1679,7 @@ function relayStream(req, res, upstream, sx) {
       if (CONNECTION_SPECIFIC_HEADERS.has(key) || key === 'content-encoding' || key === 'content-length') continue;
       responseHeaders[key] = value;
     }
+    as?.onStatus?.(upstreamRes.statusCode);
     res.writeHead(upstreamRes.statusCode, responseHeaders);
     upstreamRes.pipe(res);
     // pipe() only propagates 'end'. If the upstream leg dies mid-response
@@ -1690,7 +1795,43 @@ export function upgradeTarget(upstream, url) {
   return target;
 }
 
-export function relayUpgrade(req, socket, head, upstream, sx, { client = null, clientUsage = null, log = console.log } = {}) {
+/**
+ * relayUpgrade, as the account artifacts are published under when the
+ * handshake is an artifact one (the comment channel, /api/frame/sync) and an
+ * account is set for them. Every other handshake is relayed as it always was,
+ * in the same tick. Shared by the base server's upgrade listener and the
+ * MITM's, so the channel and the requests beside it cannot disagree about
+ * whose artifact it is.
+ *
+ * `anthropic` is false when the handshake is bound for another provider's
+ * host (the MITM routes by Host): an artifact path there is not an artifact.
+ *
+ * @param {any} req
+ * @param {any} socket
+ * @param {any} head
+ * @param {string} upstream
+ * @param {any} sx
+ * @param {Object} o
+ * @param {Record<string, any>|null|undefined} o.config
+ * @param {Record<string, any>} o.accountManager
+ * @param {boolean} [o.anthropic]
+ * @param {Record<string, any>} [o.options]  relayUpgrade's own options
+ */
+export function relayArtifactUpgrade(req, socket, head, upstream, sx, { config, accountManager, anthropic = true, options = {} }) {
+  const log = options.log || console.log;
+  const set = anthropic && isArtifactPath(classificationPath(req.url || ''))
+    && artifactAccountFor(config, accountManager).account;
+  if (!set) { relayUpgrade(req, socket, head, upstream, sx, options); return; }
+  artifactAuthorization(req.url, config, accountManager)
+    .then(as => relayUpgrade(req, socket, head, upstream, sx, { ...options, authorization: as?.authorization || null }))
+    .catch((err) => {
+      log(`[AIPool] WebSocket upgrade handler failed for ${safeLine(req?.url)}: ${err?.message || err}`);
+      try { socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch { /* already gone */ }
+      socket.destroy();
+    });
+}
+
+export function relayUpgrade(req, socket, head, upstream, sx, { client = null, clientUsage = null, log = console.log, authorization = /** @type {string|null} */ (null) } = {}) {
   const target = upgradeTarget(upstream, req.url);
   if (!target) {
     log(`[AIPool] WebSocket upgrade refused: request target ${JSON.stringify(safeLine(req.url, 128))} is not a path on the upstream`);
@@ -1713,8 +1854,12 @@ export function relayUpgrade(req, socket, head, upstream, sx, { client = null, c
     // `target`), h2 pseudo-headers and the proxy's own x-api-key (the client's
     // credential to us, not to upstream) are dropped.
     if (lk.startsWith(':') || lk === 'host' || lk === 'x-api-key') continue;
+    if (authorization && lk === 'authorization') continue;
     headers[key] = value;
   }
+  // The artifact comment channel, when an account is set for artifacts: it has
+  // to be opened as the account that owns them (see relayArtifactUpgrade).
+  if (authorization) headers.authorization = authorization;
 
   const useProxy = !!(sx?.useByDefault() && sx.isProvisioned());
   const agent = useProxy ? sxAgent(sx, target.hostname) : undefined;

@@ -24,7 +24,7 @@ MITM 모드는 claude가 AIPool을 **HTTPS 포워드 프록시**(`HTTPS_PROXY`)�
 - 쿼터를 파악하기 위해 응답의 `anthropic-ratelimit-*`를 읽습니다.
 - 어떤 계정이 쿼터 `429`를 반환하면 **다른 계정으로 요청을 다시 보내므로**, 다른 계정에 여유가 있는 한 "you've reached your limit"이 사용자에게 드러나지 않습니다.
 
-요청이 버퍼링되므로 claude는 재시도를 알아차리지 못합니다. 클라이언트 토큰 갱신(`/v1/oauth/token`), Remote Control(`/v1/code/*`), claude.ai 첨부 파일 전송(`/api/oauth/files/*`, `/api/oauth/file_upload`)은 페어링된 신원에 묶여 있어 로테이션으로 바뀐 토큰으로는 403이 나므로, 클라이언트 자신의 자격 증명으로 그대로 통과시킵니다. 업스트림 이외의 호스트는 내용을 보지 않고 그대로 터널링합니다. 서버는 base URL 클라이언트와 프록시 클라이언트를 *둘 다* 동시에 받으므로, `--no-mitm`을 붙여 실행한 인스턴스와 붙이지 않고 실행한 인스턴스가 한 서버를 공유할 수 있습니다.
+요청이 버퍼링되므로 claude는 재시도를 알아차리지 못합니다. 클라이언트 토큰 갱신(`/v1/oauth/token`), Remote Control(`/v1/code/*`), claude.ai 첨부 파일 전송(`/api/oauth/files/*`, `/api/oauth/file_upload`)은 페어링된 신원에 묶여 있어 로테이션으로 바뀐 토큰으로는 403이 나므로, 클라이언트 자신의 자격 증명으로 그대로 통과시킵니다. 아티팩트(`/api/artifacts/*`, `/api/frame/*`)도 기본적으로 같은 방식으로 통과시킵니다. 아티팩트는 올린 계정의 것이고 그 계정만 열 수 있으므로, 로테이션 중인 계정이 아니라 고정된 계정 하나로 올라가야 합니다. 기본값은 Claude Code가 로그인한 계정이며, `aipool artifacts <이름>`(설정의 `artifactAccount`)으로 풀 계정 하나를 대신 지정할 수 있습니다. 어느 쪽이든 풀이 다른 계정으로 넘어가도 아티팩트의 주인은 바뀌지 않고, 링크는 그 계정으로 로그인한 브라우저에서 열립니다. 지금 어느 계정인지는 `aipool status`의 **Artifacts** 줄에 나옵니다. 업스트림 이외의 호스트는 내용을 보지 않고 그대로 터널링합니다. 서버는 base URL 클라이언트와 프록시 클라이언트를 *둘 다* 동시에 받으므로, `--no-mitm`을 붙여 실행한 인스턴스와 붙이지 않고 실행한 인스턴스가 한 서버를 공유할 수 있습니다.
 
 Codex 계정이 있는 풀은 `chatgpt.com`도 가로채는데, 이곳은 ChatGPT Desktop이 통신하는 곳이기도 합니다. 이 앱을 실행하는 머신에서는 `proxy.terminalOnly`를 `true`로 설정해 이 호스트를 건드리지 않고 터널링하세요. 그러면 터미널의 Codex CLI는 명시적인 `/backend-api/codex` base URL을 통해 계속 풀에 접근하고, 데스크톱 앱은 자체 로그인을 유지합니다.
 

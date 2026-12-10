@@ -1,6 +1,7 @@
 import { DEFAULT_SWITCH_THRESHOLD, distributionMode } from './account-manager.js';
 import { THRESHOLD_BUCKET_KEYS, WEEKLY_BUCKET_KEYS } from './model.js';
 import { createRollingWarmupSchedule, resolveWarmupSchedule } from './warmup-schedule.js';
+import { canPublishArtifacts } from './artifact-account.js';
 
 /**
  * The rules behind the runtime-tunable settings, as changes to a config object.
@@ -45,6 +46,36 @@ export const DISTRIBUTE_MODES = {
     said: 'Session distribution adaptive — new sessions concentrate on the account with the least remaining weekly credit, tapering off as it nears the switch threshold and backing off when it is busy.',
   },
 };
+
+// What a config that does not mention a routing setting gets. Both are on, so a
+// pool spends the weekly quota that would expire unspent first without being
+// told to: distribution places each new conversation, and expiry routing picks
+// where. Either one alone leaves the fleet parked on the current account until
+// it reaches its switch threshold. A config that states a value keeps it.
+export const DEFAULT_DISTRIBUTE_SESSIONS = true;
+
+/**
+ * The distribution setting as the server applies it: what the config says, or
+ * the default when it says nothing.
+ * @param {Config|null|undefined} config
+ * @returns {boolean|string}
+ */
+export function distributeSetting(config) {
+  return config?.distributeSessions ?? DEFAULT_DISTRIBUTE_SESSIONS;
+}
+
+/**
+ * The expiry-routing block as the server applies it. `enabled` is on when the
+ * config does not say, and otherwise only a literal `true` is on, so that a
+ * hand-edited `"false"` still reads as off. The other fields pass through for
+ * the router to normalise.
+ * @param {Config|null|undefined} config
+ * @returns {Record<string, any>}
+ */
+export function expiryRoutingSetting(config) {
+  const block = config?.expiryRouting && typeof config.expiryRouting === 'object' ? config.expiryRouting : {};
+  return { ...block, enabled: block.enabled === undefined ? true : block.enabled === true };
+}
 
 const BAD_PERCENT = 'A threshold is a percentage from 1 to 100.';
 
@@ -205,8 +236,10 @@ export function setDistribution(config, mode) {
     throw new ConfigOpError('Session distribution is off, even or adaptive.');
   }
   // Compared as modes, not stored values: a hand-written `"on"` already means
-  // even, and rewriting it would be a read-modify-write for nothing.
-  const changed = distributionMode(config.distributeSessions) !== mode;
+  // even, and rewriting it would be a read-modify-write for nothing. Against
+  // the setting the server applies, so that turning it off in a config that
+  // does not mention it is a change and gets written.
+  const changed = distributionMode(distributeSetting(config)) !== mode;
   if (changed) config.distributeSessions = DISTRIBUTE_MODES[mode].value;
   return changed;
 }
@@ -226,10 +259,37 @@ export function setExpiryRouting(config, { enabled, tolerance }) {
   const current = config.expiryRouting && typeof config.expiryRouting === 'object' ? config.expiryRouting : {};
   const next = { ...current, enabled };
   if (tolerance !== undefined) next.tolerance = tolerance;
-  // Compared as the router reads the block: only a literal `true` is on.
-  const changed = (current.enabled === true) !== enabled
+  // Compared as the server applies the block: on when it does not say, and
+  // otherwise only a literal `true` is on.
+  const changed = expiryRoutingSetting(config).enabled !== enabled
     || (tolerance !== undefined && current.tolerance !== tolerance);
   if (changed) config.expiryRouting = next;
+  return changed;
+}
+
+/**
+ * Name the account artifacts are published under, or clear it (null) so they
+ * go back to the account each client is logged in to. Returns whether the
+ * config changed.
+ *
+ * Stored by display name, like a route's accounts: it is what the operator
+ * typed and what status shows back. Only a Claude subscription login can hold
+ * an artifact, so anything else is refused here rather than stored and then
+ * ignored on every request.
+ * @param {Record<string, any>} config
+ * @param {Record<string, any>|null} account  an entry of config.accounts, or null to clear
+ */
+export function setArtifactAccount(config, account) {
+  if (account === null) {
+    const had = typeof config.artifactAccount === 'string' && config.artifactAccount.length > 0;
+    delete config.artifactAccount;
+    return had;
+  }
+  if (!canPublishArtifacts(account)) {
+    throw new ConfigOpError(`"${account?.name}" cannot hold artifacts: only a Claude subscription login can (not an API key, a Codex account or a third-party backend).`);
+  }
+  const changed = config.artifactAccount !== account.name;
+  if (changed) config.artifactAccount = account.name;
   return changed;
 }
 

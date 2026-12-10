@@ -27,12 +27,19 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
   // stripped account still matches a stripped current-account marker.
   const currentAccount = status.currentAccount == null ? null : nameText(status.currentAccount);
 
-  // Only adaptive distribution swaps the Active row for a Serving row and lets
-  // the `>` marker follow the sessions; see formatActive for why the modes differ.
-  const adaptiveMode = status.sessions?.mode === 'adaptive';
+  // Session distribution swaps the Active row for a Serving row and lets the
+  // `>` marker follow the sessions; see activeLabel for why.
+  const followSessions = followsSessions(status);
 
   lines.push(paint.bold('AIPool status'));
-  lines.push(`${paint.dim(activeLabel(adaptiveMode).padEnd(12))} ${formatActive(status, currentAccount, adaptiveMode, paint)}`);
+  lines.push(`${paint.dim(activeLabel(followSessions).padEnd(12))} ${formatActive(status, currentAccount, followSessions, paint)}`);
+  const artifacts = artifactsInUse(status);
+  if (artifacts) {
+    const { accounts: on, note } = artifacts.row;
+    const shown = on.length ? on.map(a => paint.cyan(a.name)).join(paint.dim(' · ')) : paint.gray('Claude Code login');
+    lines.push(`${paint.dim('Artifacts'.padEnd(12))} ${shown}${note ? ` ${paint.dim(`(${note})`)}` : ''}`);
+    if (artifacts.problem) lines.push(`${' '.repeat(12)} ${paint.yellow(artifacts.problem)}`);
+  }
   lines.push(`${paint.dim('Switch at'.padEnd(12))} ${formatPercent(status.switchThreshold)}`);
   // Only when something is blocked: a always-visible "Blocked" row would be
   // noise for the common case, but its ABSENCE is what made a blocked model
@@ -58,8 +65,18 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
   // In a pool serving both providers each header names its own, as the TUI's
   // type column does; one provider would only repeat itself on every row.
   const mixed = new Set(accounts.map(providerOf)).size > 1;
+  // Each platform has its own cursor, so the marker follows the account's own
+  // one. `currentAccount` alone marked a single row in a pool serving several
+  // platforms, and the others' current accounts read as idle.
+  const currentOf = (/** @type {any} */ account) => {
+    const own = status.currentAccounts?.[providerOf(account)];
+    return own === undefined ? currentAccount : own == null ? null : nameText(own);
+  };
   for (const account of accounts) {
-    lines.push(renderAccountHeader(account, currentAccount, paint, now, adaptiveMode, mixed));
+    const accessCheck = quotaAccessCheck(account, status);
+    const header = renderAccountHeader(account, currentOf(account), paint, now, followSessions, mixed);
+    lines.push(header + (accessCheck ? ` / ${paint.yellow(ACCESS_CHECK_TEXT)}` : ''));
+    if (accessCheck) lines.push(`  ${paint.dim('Quota'.padEnd(8))} ${paint.yellow('usage refresh failed · figures below are last known')}`);
     for (const quotaLine of quotaLines(account, now, paint)) {
       lines.push(`  ${quotaLine}`);
     }
@@ -71,7 +88,9 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
     /** @param {string} bucket */
     const accountThresholdFor = bucket => resolveSwitchThreshold(
       account.switchThreshold, bucket, resolveFleetThreshold(status.switchThreshold, status.switchThresholds, bucket));
-    const routing = modelRoutingLine(account, accountThresholdFor, blocked, now, paint);
+    const routing = accessCheck
+      ? `${paint.dim('Models'.padEnd(8))} ${paint.yellow('access unverified — check subscription / organization OAuth settings')}`
+      : modelRoutingLine(account, accountThresholdFor, blocked, now, paint);
     if (routing) lines.push(`  ${routing}`);
     const threshold = thresholdLine(account, status, paint);
     if (threshold) lines.push(`  ${threshold}`);
@@ -117,6 +136,22 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
 // A name-sized field, fit to print: an account or route name, a glob, a pin.
 const nameText = value => safeLine(value, 64);
 
+const ACCESS_CHECK_TEXT = 'subscription/access check needed';
+
+// A usage-endpoint 403 does not prove a subscription expired or inference is
+// blocked. Report the uncertainty without changing routing or credentials.
+// Preserve the warning during an in-progress refresh; a successful one clears it.
+/**
+ * @param {Record<string, any>} account
+ * @param {Record<string, any>} status
+ */
+function quotaAccessCheck(account, status) {
+  if (account.type !== 'oauth' || providerOf(account) !== 'anthropic') return false;
+  const probe = (status.probe?.accounts || []).find((/** @type {any} */ r) => r?.name === account.name);
+  return !!probe && !['ok', 'never', 'not-applicable'].includes(probe.status)
+    && /^HTTP 403(?:\s|:|$)/.test(String(probe.error || ''));
+}
+
 // The quota windows the default status shows, in column order. A column is
 // drawn only when an account at the same provider reports that bucket.
 const COMPACT_COLUMNS = [
@@ -155,9 +190,11 @@ const WINDOW_REASONS = new Set(['quota', 'upstream-rejected', 'capped']);
  * there anything to do (Needs attention). Rotation settings and the learners'
  * internals are renderStatus's (`status -v`).
  * @param {Record<string, any>} status  the /aipool/status payload
- * @param {{ color?: boolean, now?: number }} [opts]
+ * @param {{ color?: boolean, now?: number, agy?: ReturnType<typeof readAgyStatus> }} [opts]
+ *   `agy` is the Antigravity reading to show; left out, it is read from the
+ *   cache its CLI writes, and null shows none.
  */
-export function renderStatusCompact(status, { color = process.stdout.isTTY, now = Date.now() } = {}) {
+export function renderStatusCompact(status, { color = process.stdout.isTTY, now = Date.now(), agy = readAgyStatus() } = {}) {
   const paint = colors(color);
   const lines = [];
   const sep = paint.dim(' · ');
@@ -204,6 +241,7 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
   // line: how full the enabled accounts are on average.
   const pushFleetWeekly = (/** @type {typeof rows} */ group) => {
     const weekly = group
+      .filter(r => !quotaAccessCheck(r.account, status))
       .filter(r => r.rank < 4 && r.account.quota?.unified7d != null && Number.isFinite(Number(r.account.quota.unified7d)))
       .map(r => Number(r.account.quota.unified7d));
     if (weekly.length > 1) {
@@ -214,11 +252,28 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
   if (!mixed) pushFleetWeekly(rows);
   lines.push('');
 
+  // ── Which account is each platform on, and where do artifacts go? ──
+  const using = platformsInUse(status, agy, now);
+  const artifacts = artifactsInUse(status);
+  if (artifacts) using.push(artifacts.row);
+  if (using.length) {
+    const labelWidth = Math.max(...using.map(u => u.label.length));
+    lines.push(paint.bold('Now using'));
+    for (const { label, accounts: on, note, idle } of using) {
+      const shown = on.length
+        ? on.map(a => paint.cyan(a.name) + (a.sessions ? ` ${paint.dim(String(a.sessions))}` : '')).join(sep)
+        : paint.gray(idle ? 'idle' : label === 'Artifacts' ? 'Claude Code login' : 'none');
+      lines.push(`  ${paint.dim(label.padEnd(labelWidth))}  ${shown}${note ? `  ${paint.dim(note)}` : ''}`);
+    }
+    lines.push('');
+  }
+
   // ── The accounts: a card each — name and state, then a bar per window ──
   const nameWidth = Math.max(7, ...names.map(n => n.length));
   const pushCard = (/** @type {typeof rows[number]} */ row, /** @type {typeof COMPACT_COLUMNS} */ columns) => {
     const { account } = row;
     const off = row.rank >= 4;
+    const accessCheck = quotaAccessCheck(account, status);
     const tint = row.tint(paint);
     const dot = tint(row.rank === 1 || off ? '○' : '●');
     const shown = nameText(account.name).padEnd(nameWidth);
@@ -227,6 +282,7 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
     const check = (status.probe?.accounts || []).find((/** @type {any} */ r) => r?.name === account.name);
     const checkedAt = check?.status === 'ok' ? parseTs(check.lastProbedAt) : null;
     if (checkedAt) lines.push(`    ${paint.dim('Updated'.padEnd(7))} ${paint.dim(formatAgo(checkedAt, now))}`);
+    if (accessCheck) lines.push(`    ${paint.yellow('Usage refresh failed · figures below are last known')}`);
 
     const q = account.quota || {};
     // An account without the unified windows carries its own figure in the
@@ -246,11 +302,11 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
       }
       const cap = resolveMaxUsage(account.maxUsage, key);
       const spent = Number(used) >= Number(row.thresholdFor(key)) || (cap != null && Number(used) >= cap);
-      const pctTint = off ? paint.gray : spent ? paint.red : Number(used) >= 0.7 ? paint.yellow : paint.green;
+      const pctTint = off || accessCheck ? paint.gray : spent ? paint.red : Number(used) >= 0.7 ? paint.yellow : paint.green;
       const resetTs = parseTs(q[`${key}Reset`]);
       const reset = resetTs && resetTs > now ? `resets in ${formatDuration(resetTs - now)}` : '';
       const capText = cap != null ? `${reset ? ' · ' : ''}cap ${formatPercent(cap)}` : '';
-      const bar = usageBar(used, paint, cap, { width: COMPACT_BAR, muted: off });
+      const bar = usageBar(used, paint, cap, { width: COMPACT_BAR, muted: off || accessCheck });
       lines.push(`    ${lbl} ${bar} ${pctTint(formatPercent(used).padStart(4))}  ${paint.dim(`${reset}${capText}`)}`.trimEnd());
     }
     // Purchased credits sit under the bars whenever the account holds some:
@@ -278,15 +334,17 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
     group.rows.forEach(row => pushCard(row, columns));
   }
 
-  renderAgyStatus(lines, readAgyStatus(), paint, now);
+  renderAgyStatus(lines, agy, paint, now);
 
   // ── Needs attention: only what a person should act on or know ──
   const attention = [];
   if (blocked.length) attention.push(`${paint.red('blocked models')} ${blocked.join(', ')}`);
+  if (artifacts?.problem) attention.push(`artifacts: ${paint.yellow(artifacts.problem)} — set another: aipool artifacts NAME | reset`);
   rows.forEach((row, i) => {
     const { account } = row;
     const who = names[i];
-    if (row.rank === 3) attention.push(`${who}: ${paint.red('account error')} — see the proxy log; if it persists, log in again: aipool login`);
+    const accessCheck = quotaAccessCheck(account, status);
+    if (row.rank === 3 && !accessCheck) attention.push(`${who}: ${paint.red('account error')} — see the proxy log; if it persists, log in again: aipool login`);
     const spend = account.quota?.spend;
     if (spend && spend.enabled) {
       attention.push((spend.usedMinor || 0) > 0
@@ -294,7 +352,9 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
         : `${who}: ${paint.yellow(`⚠ can bill real money past its plan (${formatMoney(spend)} used)`)}`);
     }
     const probeRow = (status.probe?.accounts || []).find((/** @type {any} */ r) => r?.name === account.name);
-    if (probeRow && !['ok', 'running', 'never', 'not-applicable'].includes(probeRow.status)) {
+    if (accessCheck) {
+      attention.push(`${who}: ${paint.yellow(ACCESS_CHECK_TEXT)} — check Claude subscription and organization OAuth settings; usage refresh failed (HTTP 403)`);
+    } else if (probeRow && !['ok', 'running', 'never', 'not-applicable'].includes(probeRow.status)) {
       attention.push(`${who}: ${paint.yellow('quota figures are not refreshing')}${probeRow.error ? paint.dim(` (${safeLine(probeRow.error, 60)})`) : ''}`);
     }
     // Purchased credits, and the free resets told alongside them. The resets
@@ -334,6 +394,109 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
 }
 
 /**
+ * The account each platform is on right now, one entry per platform.
+ *
+ * The cards mark it too, but as a dot and a state among every other account's,
+ * and the state reads "in use" only while a session is running: with nothing
+ * in flight the current account is one "ready" row among several. This names
+ * it outright, per platform, because the platforms are separate plans with
+ * separate cursors.
+ *
+ * Claude and Codex come from the server's own cursor (`currentAccounts`), which
+ * is where the next request goes. Under session distribution the cursor is
+ * not where the work is (see activeLabel), so the accounts carrying sessions
+ * are named instead, as formatActive does for -v. With nothing running the
+ * cursor is all there is to name, unless its account can no longer serve:
+ * nothing routes through the cursor while sessions are distributed, so nothing
+ * moves it off an account that has since broken, and the platform reads as
+ * idle rather than as on that account. Antigravity is not routed by this
+ * proxy: its entry is the account its CLI last reported, and says so.
+ *
+ * A platform whose cursor the payload does not name is left out rather than
+ * shown as "none": a server that predates `currentAccounts` reports one cursor
+ * for the whole pool, and that says nothing about the other platform.
+ * @param {Record<string, any>} status  the /aipool/status payload
+ * @param {ReturnType<typeof readAgyStatus>} agy
+ * @param {number} now
+ * @returns {Array<{ label: string, accounts: Array<{ name: string, sessions?: number }>, note?: string, idle?: boolean }>}
+ */
+function platformsInUse(status, agy, now) {
+  const accounts = Array.isArray(status.accounts) ? status.accounts : [];
+  const follow = followsSessions(status);
+  const byProvider = status.currentAccounts && typeof status.currentAccounts === 'object' ? status.currentAccounts : null;
+  const poolCursor = accounts.find((/** @type {any} */ a) => a?.name === status.currentAccount);
+  const out = [];
+  for (const id of /** @type {Array<keyof typeof PROVIDERS>} */ (Object.keys(PROVIDERS))) {
+    const own = accounts.filter((/** @type {any} */ a) => providerOf(a) === id);
+    if (!own.length) continue;
+    const label = PROVIDERS[id].label;
+    const serving = follow
+      ? own.filter((/** @type {any} */ a) => sessionCount(a) > 0).sort((/** @type {any} */ a, /** @type {any} */ b) => sessionCount(b) - sessionCount(a))
+      : [];
+    if (serving.length) {
+      out.push({ label, accounts: serving.map((/** @type {any} */ a) => ({ name: nameText(a.name), sessions: sessionCount(a) })) });
+      continue;
+    }
+    let cursor;
+    if (byProvider && Object.hasOwn(byProvider, id)) cursor = byProvider[id];
+    else if (poolCursor && providerOf(poolCursor) === id) cursor = status.currentAccount;
+    else continue;
+    // Judged as its card is: out for now, broken and disabled are not serving.
+    const parked = follow && own.find((/** @type {any} */ a) => a?.name === cursor);
+    if (parked && compactRow(parked, status, now).rank >= 2) {
+      out.push({ label, accounts: [], idle: true });
+      continue;
+    }
+    out.push({ label, accounts: cursor == null ? [] : [{ name: nameText(cursor) }] });
+  }
+  if (agy) {
+    out.push({
+      label: 'Antigravity',
+      accounts: [{ name: nameText(agy.email) }],
+      note: now - agy.observedAt > AGY_STALE_MS ? 'last observed' : 'observed',
+    });
+  }
+  return out;
+}
+
+/**
+ * The account artifacts are published under, as a row for the same block.
+ *
+ * It is not the account a platform is on: an artifact belongs to whoever
+ * published it, so it goes to one fixed account while rotation moves the rest.
+ * That is the account Claude Code itself is logged in to unless the operator
+ * named a pool account for it, and the row says which of the two it is showing.
+ *
+ * Null from a server that does not report it, rather than a guess.
+ * @param {Record<string, any>} status
+ * @returns {{ row: { label: string, accounts: Array<{ name: string }>, note: string }, problem: string|null }|null}
+ */
+function artifactsInUse(status) {
+  const a = status.artifacts;
+  if (!a || typeof a !== 'object') return null;
+  const label = 'Artifacts';
+  // A setting the server could not use: it is publishing under the login
+  // instead, and the row shows that, with the reason under Needs attention.
+  const problem = a.setting && a.problem
+    ? `"${nameText(a.setting)}" ${safeLine(a.problem, 64)}, so the Claude Code login is used`
+    : null;
+  if (a.account) {
+    return { row: { label, accounts: [{ name: nameText(a.account) }], note: 'set · undo: aipool artifacts reset' }, problem };
+  }
+  // The login is in the pool when its account is one of ours; a client logged
+  // in elsewhere has no name here, and is said to be outside rather than left out.
+  const logins = Array.isArray(a.logins) ? a.logins : [];
+  const names = [...new Set(logins.map((/** @type {any} */ l) => (l?.name ? nameText(l.name) : 'an account outside this pool')))];
+  const how = 'change: aipool artifacts NAME';
+  if (!names.length) return { row: { label, accounts: [], note: `default · not seen yet · ${how}` }, problem };
+  return { row: { label, accounts: names.map(name => ({ name })), note: `default: Claude Code login · ${how}` }, problem };
+}
+
+// Past this an Antigravity reading is called the last one seen rather than the
+// current one: its CLI reports on its own schedule, and only while it runs.
+const AGY_STALE_MS = 600_000;
+
+/**
  * The Antigravity block: the quota the Antigravity CLI last reported through
  * its status line (see agy-status.js), or nothing when it never has.
  * @param {string[]} lines
@@ -343,7 +506,7 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
  */
 function renderAgyStatus(lines, agy, paint, now) {
   if (!agy) return;
-  const stale = now - agy.observedAt > 600_000;
+  const stale = now - agy.observedAt > AGY_STALE_MS;
   lines.push(paint.bold('Antigravity'));
   lines.push(`○ ${nameText(agy.email)}  ${paint.dim(stale ? 'last observed' : 'observed')}`);
   for (const [label, key] of [['Gemini 5h', 'gemini-5h'], ['Gemini week', 'gemini-weekly'], ['Claude/GPT 5h', '3p-5h'], ['Claude/GPT week', '3p-weekly']]) {
@@ -388,6 +551,14 @@ function compactRow(account, status, now) {
 
   if (account.disabled) {
     Object.assign(row, { rank: 4, state: 'disabled', tint: /** @type {Tint} */ (p => p.gray) });
+  } else if (quotaAccessCheck(account, status)) {
+    // A live session is evidence of activity even if quota access was denied.
+    // An idle account with that denial cannot be confidently labelled ready.
+    Object.assign(row, {
+      rank: active > 0 ? 0 : 2, order: active > 0 ? -active : Infinity,
+      state: `${active > 0 ? `in use · ${active} active · ` : ''}${ACCESS_CHECK_TEXT}`,
+      tint: /** @type {Tint} */ (p => p.yellow),
+    });
   } else if (account.onCredits) {
     // Past its plan limit and serving anyway, on purchased credits the operator
     // allowed: available, but in the colour of money being spent.
@@ -691,19 +862,31 @@ function routingLines(routes, blocked, paint) {
   return lines;
 }
 
-// `currentAccount` is the ROTATION CURSOR. Under ADAPTIVE distribution that is
-// not the account serving the traffic: the adaptive picker scores every
-// candidate per session and never moves the cursor, so it is just where a
-// SESSION-LESS request would go, and reporting it as "Active" points at one
-// account while several are serving. Observed live: the cursor sat on an
-// account holding a 34% share while the account beside it held 66%.
+// `currentAccount` is the ROTATION CURSOR. Under session distribution that is
+// not the account serving the traffic: both pickers, even and adaptive, choose
+// an account per conversation and never move the cursor, so it is just where
+// the server last rested, and reporting it as "Active" points at one account
+// while others are serving. Observed live, adaptive: the cursor sat on an
+// account holding a 34% share while the account beside it held 66%. Even, with
+// expiry routing: the cursor sat on an account in error while every session
+// ran on another.
 //
-// So the label follows the mode. Off — and in plain even distribution, whose
-// picker still walks from the cursor — the cursor is the active account and
-// the row reads as it always has. Adapting, the cursor is named for what it is
+// So the label follows the mode. Off, the cursor is the active account and the
+// row reads as it always has. Distributing, the cursor is named for what it is
 // and the accounts actually carrying sessions are listed instead.
-function activeLabel(adaptiveMode) {
-  return adaptiveMode ? 'Serving' : 'Active';
+function activeLabel(followSessions) {
+  return followSessions ? 'Serving' : 'Active';
+}
+
+/**
+ * Whether sessions are being distributed, in either mode. `mode` is absent
+ * from a server that predates it, which reports the boolean alone.
+ * @param {Record<string, any>} status
+ */
+function followsSessions(status) {
+  const sessions = status?.sessions;
+  if (!sessions || typeof sessions !== 'object') return false;
+  return typeof sessions.mode === 'string' ? sessions.mode !== 'off' : sessions.distribute === true;
 }
 
 // A session count off the wire: anything that is not a finite number is zero.
@@ -711,8 +894,19 @@ function sessionCount(account) {
   return Number.isFinite(account?.sessions) ? account.sessions : 0;
 }
 
-function formatActive(status, currentAccount, adaptiveMode, paint) {
-  if (!adaptiveMode) return paint.cyan(currentAccount || 'none');
+function formatActive(status, currentAccount, followSessions, paint) {
+  if (!followSessions) {
+    // One cursor per platform: the single `currentAccount` is whichever
+    // platform routed last, so in a pool serving several it named one and left
+    // the reader to find the others among the account rows.
+    const per = platformsInUse(status, null, 0);
+    if (per.length > 1) {
+      return per
+        .map(p => `${paint.dim(p.label)} ${paint.cyan(p.accounts[0]?.name || 'none')}`)
+        .join(paint.dim(' · '));
+    }
+    return paint.cyan(currentAccount || 'none');
+  }
   const serving = (status.accounts || []).filter(a => sessionCount(a) > 0);
   const cursor = paint.dim(`cursor ${currentAccount || 'none'}`);
   if (!serving.length) {
@@ -729,7 +923,7 @@ function formatActive(status, currentAccount, adaptiveMode, paint) {
 
 function renderAccountHeader(account, currentAccount, paint, now, followSessions = false, showProvider = false) {
   const acctName = nameText(account.name);
-  // Under adaptive distribution the marker follows the sessions rather than the
+  // Under session distribution the marker follows the sessions rather than the
   // cursor, so the accounts flagged here are the ones the fleet is running on.
   const current = followSessions ? sessionCount(account) > 0 : acctName === currentAccount;
   const marker = current ? paint.cyan('>') : ' ';

@@ -185,6 +185,20 @@ aipool peer sweep                           # 할 일이 없어진 대기 프로
 
 훅은 `install`을 실행한 뒤 새로 연 Claude 세션부터 적용됩니다. 이미 열려 있던 세션에 적용하려면 세션을 다시 여세요.
 
+## 연결이 끊긴 요청 한 번 자동 재시도
+
+```bash
+aipool retry on       # 자동 재시도 켜기
+aipool retry status   # 설정 확인
+aipool retry off      # 자동 재시도 끄기
+```
+
+Claude Code의 연결 끊김·응답 중단 오류가 표시되면 같은 세션에서 마지막 사용자 요청을 한 번 이어서 처리합니다. Claude의 `UserPromptSubmit`·`StopFailure` 훅과 `asyncRewake`, `prompt_id`가 필요하며, Claude Code 2.1.327에서 확인했습니다. 설정 변경 후 기존 Claude 세션은 다시 열어야 합니다. 이 설정은 해당 Claude 설정 폴더의 세션들에 적용됩니다.
+
+원래 사용자 요청 ID별로 재시도 기록을 파일에 남깁니다. 자동 재시도도 실패하면 멈추며, 도구 실행이나 일반 턴 종료로 횟수가 초기화되지 않습니다. 새 사용자 요청에만 새 기회를 줍니다. 인증·한도·요청 형식 오류와 하위 에이전트는 자동 재시도하지 않습니다. Claude 자체의 통신 재시도가 끝나 오류로 멈춘 뒤 추가하는 재개는 한 번이며, Claude 내부 HTTP 시도 횟수를 제한하는 설정은 아닙니다.
+
+HTTP 응답을 그대로 재전송하는 대신, 같은 대화에 이어서 처리하라는 지시를 전달합니다. 완료된 도구 결과와 실행 중인 명령을 먼저 확인하도록 지시하지만, 외부 작업의 중복 실행 자체를 보장해서 막는 기능은 아닙니다. Claude 설정 폴더의 `aipool-retry/`에는 요청 ID와 재시도 여부만 저장하며 대화 내용은 저장하지 않습니다.
+
 ## 명령어 레퍼런스
 
 ```bash
@@ -209,8 +223,9 @@ aipool priority <name> 1 # 로테이션 우선순위 설정(낮을수록 우선)
 aipool route list        # 모델별 라우트 관리(add/rm)
 aipool threshold 90      # 다음 계정으로 전환되는 사용률 임계값
 aipool credits on        # Codex 플랜 한도 이후 구매 크레딧으로 계속 처리(off로 중단)
-aipool distribute on     # 새 세션을 우선순위가 같은 계정들에 분산
-aipool expiry on         # 쓰지 않으면 만료될 주간 쿼터부터 먼저 사용
+aipool artifacts [name]  # 아티팩트를 올릴 계정 표시/지정(reset으로 기본값: Claude Code 로그인 계정)
+aipool distribute off    # 세션 분산 끄기(기본값은 켜짐, adaptive는 세 번째 모드)
+aipool expiry off        # 만료 임박 쿼터 우선 사용 끄기(기본값은 켜짐)
 aipool probe 300         # 백그라운드 쿼터 갱신 활성화(기본값은 꺼짐)
 aipool warmup 600        # keep-warm 활성화(기본값은 꺼짐, 쿼터 소모)
 aipool warmup reset 15:30 --timezone Europe/Moscow
@@ -225,7 +240,7 @@ aipool version           # 설치된 버전 출력
 aipool help              # 전체 명령어 표시
 ```
 
-`aipool status`는 계정 풀 상태를 사람이 읽기 좋은 텍스트로 한 번 출력합니다. 헤더는 작업을 계속할 수 있는지를 알려 줍니다. 지금 사용 가능한 계정 수(하나도 없으면 첫 계정이 언제 돌아오는지)와 활성 세션 수를 보여 주고, **Fleet weekly** 막대는 활성화된 계정들의 주간 창이 평균적으로 얼마나 찼는지 나타냅니다. 그 아래에는 계정별 카드가 가장 유용한 순서(사용 중, 준비됨, 소진됨(가장 빨리 돌아오는 계정부터), 고장, 비활성화)로 나옵니다. 각 카드에는 점과 **상태**(`in use · N active`, `ready`, `limit reached · back in 2d4h`, `rate limited · back in 3m`, `error`, `disabled`)가 표시되고, 이어서 쿼터 창마다 막대가 하나씩 사용률 및 리셋 시점과 함께 표시됩니다. 백분율은 여유가 있으면 녹색, 70%부터는 노란색, 계정의 전환 임계값(또는 막대에 표시되는 `maxUsage` 상한)에 도달하면 빨간색입니다. **Needs attention**은 주의가 필요한 항목이 있을 때만 나타납니다. 고장 난 계정, 초과 사용 과금, 갱신이 멈춘 쿼터 수치, 차단된 모델 등이 이에 해당합니다. 로테이션 설정(전환 임계값, 분산 모드)과 TUI가 보여 주는 계정별 상세 내역(모델별 사용 가능 여부, 사용량, 프로브 및 적응형 분산 상세, 클라이언트별 사용량)은 `aipool status -v`에서 볼 수 있습니다. SSH나 스크립트에서 쓰기 편리하며, 기계가 읽을 수 있는 출력이 필요하면 `--json`을 사용합니다. JSON의 `server.version`은 응답하는 프로세스의 버전으로, 시작할 때 한 번만 읽습니다. 따라서 `aipool update` 직후에는 재시작하기 전까지 여전히 이전 코드의 버전이 표시되지만, 설치된 CLI의 `aipool version`은 이미 새 버전을 표시합니다.
+`aipool status`는 계정 풀 상태를 사람이 읽기 좋은 텍스트로 한 번 출력합니다. 헤더는 작업을 계속할 수 있는지를 알려 줍니다. 지금 사용 가능한 계정 수(하나도 없으면 첫 계정이 언제 돌아오는지)와 활성 세션 수를 보여 주고, **Fleet weekly** 막대는 활성화된 계정들의 주간 창이 평균적으로 얼마나 찼는지 나타냅니다. **Now using** 블록은 플랫폼(Claude, Codex, Antigravity)마다 지금 쓰는 계정을 한 줄씩 보여 줍니다. 세션 분산이 켜져 있으면(기본값) Claude와 Codex는 세션을 처리 중인 계정들이 세션 수와 함께, 많은 순으로 나옵니다. 처리 중인 세션이 없으면 서버가 마지막으로 머문 계정(`--json`의 `currentAccounts`)이 나오고, 그 계정이 지금 요청을 받을 수 없는 상태이면 `idle`로 표시됩니다. 분산을 끄면 다음 요청이 나갈 계정인 `currentAccounts`가 실행 중인 세션이 없어도 그대로 표시됩니다. Antigravity는 AIPool이 라우팅하지 않으므로 Antigravity CLI가 마지막으로 보고한 계정이 `observed`(10분이 지나면 `last observed`)와 함께 표시됩니다. 같은 블록의 **Artifacts** 줄은 아티팩트가 올라가는 계정입니다. 이 계정은 로테이션과 무관하게 하나로 고정됩니다. 기본값은 Claude Code가 로그인한 계정(`default: Claude Code login`)이고, `aipool artifacts <이름>`으로 풀 계정을 지정하면 `set`으로 표시됩니다. 링크는 그 계정으로 로그인한 브라우저에서만 열립니다. 기본값일 때 그 계정이 누구인지는, 클라이언트가 보낸 토큰으로 서버가 프로필을 한 번 조회해 알아냅니다(토큰은 저장하지 않으며, 풀에 없는 계정이면 이름 대신 `an account outside this pool`로 표시합니다). 그 아래에는 계정별 카드가 가장 유용한 순서(사용 중, 준비됨, 소진됨(가장 빨리 돌아오는 계정부터), 고장, 비활성화)로 나옵니다. 각 카드에는 점과 **상태**(`in use · N active`, `ready`, `limit reached · back in 2d4h`, `rate limited · back in 3m`, `error`, `disabled`)가 표시되고, 이어서 쿼터 창마다 막대가 하나씩 사용률 및 리셋 시점과 함께 표시됩니다. 백분율은 여유가 있으면 녹색, 70%부터는 노란색, 계정의 전환 임계값(또는 막대에 표시되는 `maxUsage` 상한)에 도달하면 빨간색입니다. **Needs attention**은 주의가 필요한 항목이 있을 때만 나타납니다. 고장 난 계정, 초과 사용 과금, 갱신이 멈춘 쿼터 수치, 차단된 모델 등이 이에 해당합니다. 로테이션 설정(전환 임계값, 분산 모드)과 TUI가 보여 주는 계정별 상세 내역(모델별 사용 가능 여부, 사용량, 프로브 및 적응형 분산 상세, 클라이언트별 사용량)은 `aipool status -v`에서 볼 수 있습니다. SSH나 스크립트에서 쓰기 편리하며, 기계가 읽을 수 있는 출력이 필요하면 `--json`을 사용합니다. JSON의 `server.version`은 응답하는 프로세스의 버전으로, 시작할 때 한 번만 읽습니다. 따라서 `aipool update` 직후에는 재시작하기 전까지 여전히 이전 코드의 버전이 표시되지만, 설치된 CLI의 `aipool version`은 이미 새 버전을 표시합니다.
 
 `status`는 출력 전에 계정별 사용량을 조회하며, 갱신된 계정에는 `Updated` 시각을 표시합니다. 조회가 실패하면 마지막 값을 유지하고 실패 원인을 알립니다. 백그라운드 프로브가 꺼져 있어도 동작합니다. 반복 호출하는 스크립트에서는 `aipool status --cached --json`으로 조회를 생략하고 저장된 값을 읽을 수 있습니다. Antigravity는 해당 CLI의 마지막 관측값을 표시합니다.
 
@@ -237,6 +252,10 @@ aipool help              # 전체 명령어 표시
 $ aipool status
 AIPool · ● 2 of 2 accounts available
 Fleet weekly [███████████████████████░░░░░░░] 75% used · average of 2 enabled accounts
+
+Now using
+  Claude     work@example.com
+  Artifacts  work@example.com  default: Claude Code login · change: aipool artifacts NAME
 
 ○ work@example.com  ready
     5h      [█████████████░░░░░░░░░░░░░░░░░]  42%  resets in 30m

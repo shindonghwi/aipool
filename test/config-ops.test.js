@@ -116,6 +116,13 @@ test('a bucket threshold is refused as a whole when any pair is bad', () => {
 });
 
 test('distribution stores what the router reads and reports whether it changed', () => {
+  // A config that does not say is on, so only leaving that is a change.
+  const unsaid = {};
+  assert.equal(setDistribution(unsaid, 'even'), false, 'absent already reads as on');
+  assert.equal('distributeSessions' in unsaid, false);
+  assert.equal(setDistribution(unsaid, 'off'), true);
+  assert.equal(unsaid.distributeSessions, false);
+
   const config = {};
   assert.equal(setDistribution(config, 'adaptive'), true);
   assert.equal(config.distributeSessions, 'adaptive');
@@ -233,9 +240,18 @@ test('expiry routing is switched on and off, keeping the rest of its block', () 
   assert.equal(setExpiryRouting(config, { enabled: false }), true);
   assert.deepEqual(config.expiryRouting, { enabled: false, preempt: false, tolerance: 2 });
 
+  // A config that does not say is on, so only turning it off is a change.
   const bare = {};
-  assert.equal(setExpiryRouting(bare, { enabled: false }), false, 'absent already reads as off');
-  // Only a literal true is on, as the router reads it.
+  assert.equal(setExpiryRouting(bare, { enabled: true }), false, 'absent already reads as on');
+  assert.equal('expiryRouting' in bare, false);
+  assert.equal(setExpiryRouting(bare, { enabled: false }), true);
+  assert.deepEqual(bare.expiryRouting, { enabled: false });
+  // A block that leaves `enabled` out is on too, and keeps its other fields.
+  const noFlag = { expiryRouting: { tolerance: 3 } };
+  assert.equal(setExpiryRouting(noFlag, { enabled: true }), false);
+  assert.equal(setExpiryRouting(noFlag, { enabled: false }), true);
+  assert.deepEqual(noFlag.expiryRouting, { tolerance: 3, enabled: false });
+  // Stated, only a literal true is on, as the router reads it.
   const handEdited = { expiryRouting: { enabled: 'true' } };
   assert.equal(setExpiryRouting(handEdited, { enabled: true }), true);
   assert.equal(handEdited.expiryRouting.enabled, true);

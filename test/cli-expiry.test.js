@@ -46,11 +46,33 @@ function runCli(configPath, cliArgs) {
 
 const readExpiry = async path => JSON.parse(await readFile(path, 'utf8')).expiryRouting;
 
-test('expiry with no argument reports the setting', async () => {
+test('expiry with no argument reports the setting, which is on unless the config says otherwise', async () => {
   const path = await writeConfig();
   const res = await runCli(path, ['expiry']);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /Expiry routing: off \(tolerance 1\.5\)/);
+  assert.match(res.stdout, /Expiry routing: on \(tolerance 1\.5\)/);
+
+  const off = await runCli(await writeConfig({ enabled: false }), ['expiry']);
+  assert.match(off.stdout, /Expiry routing: off \(tolerance 1\.5\)/);
+  // Stated, only a literal true is on: a hand-edited "false" is a truthy string.
+  const handEdited = await runCli(await writeConfig({ enabled: 'false' }), ['expiry']);
+  assert.match(handEdited.stdout, /Expiry routing: off/);
+});
+
+test('expiry off is written into a config that did not mention it', async () => {
+  const path = await writeConfig();
+  const res = await runCli(path, ['expiry', 'off']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(await readExpiry(path), { enabled: false });
+});
+
+test('expiry on leaves a config that did not mention it alone', async () => {
+  const path = await writeConfig();
+  const before = await readFile(path, 'utf8');
+  const res = await runCli(path, ['expiry', 'on']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /Expiry routing on/);
+  assert.equal(await readFile(path, 'utf8'), before);
 });
 
 test('expiry on writes the setting and keeps preempt', async () => {

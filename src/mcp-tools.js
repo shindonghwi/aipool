@@ -4,6 +4,7 @@ import { atomicConfigUpdate } from './config.js';
 import {
   ConfigOpError,
   DISTRIBUTE_MODES,
+  distributeSetting,
   removeRoute,
   setBlockedModels,
   setBucketThresholds,
@@ -134,7 +135,7 @@ function fleetStatus({ accountManager, hooks }) {
 function tunableSettings({ config }) {
   return {
     switchThreshold: config.switchThreshold ?? null,
-    distribution: distributionMode(config.distributeSessions),
+    distribution: distributionMode(distributeSetting(config)),
     quotaProbeSeconds: config.quotaProbeSeconds || 0,
     warmupSeconds: config.warmupSeconds || 0,
     warmupSchedule: config.warmupSchedule || null,
