@@ -2595,6 +2595,19 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // windows the retry-after is read from have to be the same accounts, or the
     // two halves of one sentence contradict each other.
     const candidates = candidateAccounts(accountManager, ctx.model, ctx.provider);
+
+    // A candidate stopped only by a dead login may have a new one waiting in
+    // the file it reads its credential from: its owner signs in again in the
+    // Codex CLI or Claude Code, not here, and nothing else reads that file
+    // while the account is out of rotation. Look once before refusing.
+    if (!ctx.reimported && hooks.reimportCredentials
+        && candidates.some(a => a.status === 'error' && !a.disabled)) {
+      ctx.reimported = true;
+      const revived = await hooks.reimportCredentials();
+      if (clientGone(res)) { ctx.abandoned = true; return; }
+      if (revived > 0) return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
+    }
+
     const retryAfter = computeRetryAfter(accountManager, candidates, ctx.model);
 
     // Long-hold mode: hold the HTTP connection and poll until an account

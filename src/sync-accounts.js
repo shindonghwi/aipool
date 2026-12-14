@@ -1,9 +1,93 @@
-import { importCredentials } from './oauth.js';
+import { credentialsFileFor, importAccountCredentials } from './resolve-accounts.js';
 import { sameIdentity } from './identity.js';
 import { safeLine } from './safe-text.js';
-import { removedAccountIds } from './account-pairing.js';
+import { removedAccountIds, configIndexFor } from './account-pairing.js';
 import { ensureAccountIds } from './account-id.js';
 import { accountSwitchThreshold, accountUseCredits, accountUseCreditsUntil } from './account-manager.js';
+
+/**
+ * Hand a running account the token pair read for it, unless it already holds
+ * that pair or a newer one. Returns whether it took them.
+ * @param {import('./account-manager.js').AccountManager} accountManager
+ * @param {Record<string, any>} mgr
+ * @param {{ accessToken?: string, refreshToken?: string, expiresAt?: number, accountId?: string }} cred
+ */
+function adoptTokens(accountManager, mgr, cred) {
+  const changed = mgr.credential !== cred.accessToken ||
+    mgr.refreshToken !== cred.refreshToken;
+  // Don't overwrite in-memory credentials with staler ones from disk
+  // (e.g. after a TUI import updated the AM before saveConfig wrote to disk)
+  const diskIsStaler = cred.expiresAt && mgr.expiresAt &&
+    cred.expiresAt < mgr.expiresAt;
+  if (!changed || diskIsStaler) return false;
+  accountManager.updateAccountTokens(mgr.index, cred);
+  // A Codex token is scoped to one ChatGPT account and the request names that
+  // account in a header, so a different login in the file needs its id too.
+  if (cred.accountId) mgr.accountId = cred.accountId;
+  return true;
+}
+
+/**
+ * Re-read the credentials file behind each account upstream has rejected, and
+ * put back in rotation any whose file now holds a different login. Returns how
+ * many came back.
+ *
+ * An `importFrom` account is signed in somewhere else — the Codex CLI, Claude
+ * Code — and that is where its owner signs in again once the login dies. The
+ * new login then sat in the file unread: nothing looks at an account in
+ * `error`, so every request went on getting the synthetic 429 until someone
+ * thought to reload or restart the proxy. The caller is the request that found
+ * no account to serve it, which is the moment the file is worth a look.
+ * @param {Record<string, any>} memConfig
+ * @param {import('./account-manager.js').AccountManager} accountManager
+ */
+export async function reimportRejectedAccounts(memConfig, accountManager) {
+  let revived = 0;
+  for (const mgr of accountManager.accounts) {
+    if (mgr.status !== 'error' || mgr.disabled || mgr.type !== 'oauth') continue;
+    const entry = memConfig.accounts[configIndexFor(memConfig.accounts, accountManager.accounts, mgr.index)];
+    const from = entry && credentialsFileFor(entry);
+    if (!from) continue;
+    try {
+      const creds = await importAccountCredentials(entry, from);
+      if (!creds.accessToken || !adoptTokens(accountManager, mgr, creds)) continue;
+      revived++;
+      console.log(`[AIPool] Account "${safeLine(mgr.name, 64)}" picked up a new login from ${from} — back in rotation`);
+    } catch (/** @type {any} */ err) {
+      console.error(`[AIPool] Re-import failed for "${safeLine(mgr.name, 64)}": ${err.message}`);
+    }
+  }
+  return revived;
+}
+
+/**
+ * `reimportRejectedAccounts` as the request path may call it: one read at a
+ * time, and none within `floorMs` of the last.
+ *
+ * Every request refused while an account stays dead reaches this, and a client
+ * retrying a 429 sends several a minute. Reading the same file for each is
+ * waste, and for Claude Code's own login the read is a Keychain lookup in a
+ * subprocess.
+ * @param {Record<string, any>} memConfig
+ * @param {import('./account-manager.js').AccountManager} accountManager
+ * @param {{ floorMs?: number, now?: () => number }} [options]
+ * @returns {() => Promise<number>}
+ */
+export function rejectedAccountReimporter(memConfig, accountManager, { floorMs = 5000, now = Date.now } = {}) {
+  /** @type {Promise<number>|null} */
+  let running = null;
+  /** @type {number|null} */
+  let finishedAt = null;
+  return () => {
+    if (running) return running;
+    if (finishedAt !== null && now() - finishedAt < floorMs) return Promise.resolve(0);
+    running = reimportRejectedAccounts(memConfig, accountManager).finally(() => {
+      finishedAt = now();
+      running = null;
+    });
+    return running;
+  };
+}
 
 /**
  * Sync accounts from disk config: add new accounts and refresh credentials
@@ -167,12 +251,13 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     if (mgr.disabled !== wantDisabled) accountManager.setDisabled(mgr.index, wantDisabled);
 
     // Existing account — resolve fresh credentials from disk
-    /** @type {{ accessToken?: string, refreshToken?: string, expiresAt?: number, apiKey?: string }|null} */
+    /** @type {{ accessToken?: string, refreshToken?: string, expiresAt?: number, accountId?: string, apiKey?: string }|null} */
     let freshCred = null;
-    if (diskAcct.type === 'oauth' && diskAcct.importFrom) {
+    // The same file, read the same way, as a restart would read it.
+    const from = diskAcct.type === 'oauth' ? credentialsFileFor(diskAcct) : null;
+    if (from) {
       try {
-        const creds = await importCredentials(diskAcct.importFrom);
-        freshCred = { accessToken: creds.accessToken, refreshToken: creds.refreshToken, expiresAt: creds.expiresAt };
+        freshCred = await importAccountCredentials(diskAcct, from);
       } catch (/** @type {any} */ err) {
         console.error(`[AIPool] Re-import failed for "${safeLine(diskAcct.name, 64)}": ${err.message}`);
       }
@@ -185,14 +270,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     if (!freshCred) continue;
 
     if (freshCred.accessToken) {
-      const changed = mgr.credential !== freshCred.accessToken ||
-        mgr.refreshToken !== freshCred.refreshToken;
-      // Don't overwrite in-memory credentials with staler ones from disk
-      // (e.g. after a TUI import updated the AM before saveConfig wrote to disk)
-      const diskIsStaler = freshCred.expiresAt && mgr.expiresAt &&
-        freshCred.expiresAt < mgr.expiresAt;
-      if (changed && !diskIsStaler) {
-        accountManager.updateAccountTokens(mgr.index, freshCred);
+      if (adoptTokens(accountManager, mgr, freshCred)) {
         console.log(`[AIPool] Refreshed credentials for "${safeLine(mgr.name, 64)}"`);
       }
     } else if (freshCred.apiKey && mgr.credential !== freshCred.apiKey) {

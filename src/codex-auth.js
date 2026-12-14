@@ -63,10 +63,18 @@ export async function importCodexCredentials(filePath = DEFAULT_CODEX_CREDENTIAL
 
   const claims = decodeJwtClaims(tokens.id_token) || {};
   const auth = claims['https://api.openai.com/auth'] || {};
+  // The file records no expiry of its own; the access token's `exp` claim is
+  // the only one there is. Without it an imported login kept the `expiresAt`
+  // of the token it replaced, and a reload had nothing to tell a new login
+  // from an older copy of the one already held.
+  const exp = Number(decodeJwtClaims(tokens.access_token)?.exp);
 
   return {
     accessToken: tokens.access_token,
     refreshToken: tokens.refresh_token,
+    // Left out when the token is not a JWT, so the spread in resolveAccounts
+    // does not blank an expiry the entry already carries.
+    ...(Number.isFinite(exp) && exp > 0 && { expiresAt: exp * 1000 }),
     // Scopes the token to one ChatGPT account. Prefer the id_token claim and
     // fall back to the stored value: they agree in practice, but the claim is
     // the one the server itself issued.

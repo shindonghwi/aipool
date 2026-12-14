@@ -50,6 +50,21 @@ test('a malformed id_token does not break the import', async () => {
   assert.equal(creds.email, undefined);
 });
 
+// The file has no expiry field; the access token's own `exp` is the record.
+test('the expiry is read from the access token', async () => {
+  const home = await writeAuth({ tokens: { access_token: jwt({ exp: 1_800_000_000 }), refresh_token: 'rt' } });
+  const creds = await importCodexCredentials('~/.codex/auth.json', { home });
+  assert.equal(creds.expiresAt, 1_800_000_000_000);
+});
+
+// Left out, not undefined: resolveAccounts spreads this over the config entry,
+// and an undefined key would blank the expiry the entry already carries.
+test('an access token that is not a JWT reports no expiry', async () => {
+  const home = await writeAuth({ tokens: { access_token: 'at', refresh_token: 'rt' } });
+  const creds = await importCodexCredentials('~/.codex/auth.json', { home });
+  assert.equal('expiresAt' in creds, false);
+});
+
 test('a file with no tokens yields no access token, so the account is skipped', async () => {
   const home = await writeAuth({});
   const creds = await importCodexCredentials('~/.codex/auth.json', { home });

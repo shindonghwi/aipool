@@ -21,9 +21,9 @@ import {
   canUpsertOAuthAccount,
   oauthIdentityFields,
 } from './identity.js';
-import { resolveAccounts } from './resolve-accounts.js';
+import { resolveAccounts, credentialsFileFor, codexEntryReadingAccount } from './resolve-accounts.js';
 import { loginCodex } from './codex-auth.js';
-import { syncAccountsFromDisk } from './sync-accounts.js';
+import { syncAccountsFromDisk, rejectedAccountReimporter } from './sync-accounts.js';
 import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds } from './account-pairing.js';
 import { ensureAccountIds } from './account-id.js';
 import * as alias from './alias.js';
@@ -643,6 +643,9 @@ async function serverCommand() {
 
   // Expose reload to the proxy's control endpoint (works with or without TUI).
   hooks.reload = reloadAccounts;
+  // Asked by a request that found no account to serve it, before it answers
+  // 429: a login signed in again elsewhere is only in its credentials file.
+  hooks.reimportCredentials = rejectedAccountReimporter(config, accountManager);
   hooks.persistAccounts = () => atomicConfigUpdate(mergeAccountsOnto);
   hooks.getStatusExtra = () => ({
     // Read live from the shared config (not a startup snapshot) so the TUI's
@@ -908,7 +911,8 @@ async function loginCodexCommand() {
   // the copy loaded before the flow would put the dead token back, and that
   // account would fail on its next restart. So the upsert runs against a fresh
   // read of the file, and only this account's row is touched.
-  await atomicConfigUpdate(config => {
+  let saved = true;
+  await atomicConfigUpdate(async config => {
     const name = argValue('--name') || creds.email
       || `codex-${config.accounts.filter(a => a.provider === 'codex').length + 1}`;
 
@@ -934,12 +938,23 @@ async function loginCodexCommand() {
       const prev = config.accounts[idx];
       config.accounts[idx] = { ...prev, ...account, name: prev.name };
       console.log(`Updated account "${prev.name}"`);
-    } else {
-      config.accounts.push(account);
-      console.log(`Added account "${account.name}"${creds.planType ? ` (${creds.planType})` : ''}`);
+      return;
     }
+    // No entry stores this account, but one may read it from a credentials
+    // file. That entry goes on taking its login from the file, so it is left
+    // as it is and nothing is added beside it.
+    const pooled = await codexEntryReadingAccount(config.accounts, account.accountId);
+    if (pooled) {
+      saved = false;
+      console.log(`"${pooled.name}" already pools this ChatGPT account, reading its login from ${credentialsFileFor(pooled)}.`);
+      console.log('Nothing was added: a second entry would be the same subscription listed twice.');
+      console.log('To renew that login, sign in with the Codex CLI: codex login');
+      return;
+    }
+    config.accounts.push(account);
+    console.log(`Added account "${account.name}"${creds.planType ? ` (${creds.planType})` : ''}`);
   });
-  console.log(`Saved to ${getConfigPath()}`);
+  if (saved) console.log(`Saved to ${getConfigPath()}`);
 }
 
 async function loginCommand() {

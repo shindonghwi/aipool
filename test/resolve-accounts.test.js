@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resolveAccounts } from '../src/resolve-accounts.js';
+import { resolveAccounts, codexEntryReadingAccount } from '../src/resolve-accounts.js';
 
 const HOUR = 3600_000;
 
@@ -175,4 +175,38 @@ test('a Codex account with no credentials still takes them from the CLI file', a
     assert.equal(acct.refreshToken, 'cli-refresh');
     assert.equal(acct.accountId, 'cli-account-id');
   });
+});
+
+// `aipool login --codex` asks this before it adds a row. An entry that reads
+// the Codex CLI's file stores no account id, so a login for the account it
+// already pools matched nothing and became a second row for one subscription.
+test('a login is recognised as the account a file-backed Codex entry already reads', async () => {
+  await withTmp(async dir => {
+    const path = await codexFile(dir, 'auth.json', {
+      access_token: 'cli-access', refresh_token: 'cli-refresh', account_id: 'acct-cli',
+    });
+    const accounts = [
+      { name: 'claude@example.com', type: 'oauth', accessToken: 'c' },
+      // A stale copy of a token beside importFrom is what a save used to leave;
+      // the entry still reads the file.
+      { name: 'me@example.com (codex)', type: 'oauth', provider: 'codex', importFrom: path, accessToken: 'stale' },
+    ];
+
+    assert.equal(await codexEntryReadingAccount(accounts, 'acct-cli'), accounts[1]);
+    assert.equal(await codexEntryReadingAccount(accounts, 'acct-other'), null, 'a different ChatGPT account is a new row');
+    assert.equal(await codexEntryReadingAccount(accounts, undefined), null, 'a login with no account id proves nothing');
+  });
+});
+
+// Only an entry that reads a file is looked at. One holding its own login is
+// matched by its stored id, by the caller, and no file is read for it — the
+// real CLI file least of all. A file that cannot be read names no account.
+test('entries with their own login, and unreadable files, pool nothing through a file', async () => {
+  const accounts = [
+    { name: 'own', type: 'oauth', provider: 'codex', accessToken: 'own', refreshToken: 'r', accountId: 'acct-own' },
+    { name: 'gone', type: 'oauth', provider: 'codex', importFrom: '/nonexistent/auth.json' },
+  ];
+
+  assert.equal(await codexEntryReadingAccount(accounts, 'acct-own'), null);
+  assert.equal(await codexEntryReadingAccount(accounts, 'acct-cli'), null);
 });
