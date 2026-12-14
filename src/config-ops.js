@@ -2,6 +2,7 @@ import { DEFAULT_SWITCH_THRESHOLD, distributionMode } from './account-manager.js
 import { THRESHOLD_BUCKET_KEYS, WEEKLY_BUCKET_KEYS } from './model.js';
 import { createRollingWarmupSchedule, resolveWarmupSchedule } from './warmup-schedule.js';
 import { canPublishArtifacts } from './artifact-account.js';
+import { providerOf } from './provider.js';
 
 /**
  * The rules behind the runtime-tunable settings, as changes to a config object.
@@ -264,6 +265,37 @@ export function setExpiryRouting(config, { enabled, tolerance }) {
   const changed = expiryRoutingSetting(config).enabled !== enabled
     || (tolerance !== undefined && current.tolerance !== tolerance);
   if (changed) config.expiryRouting = next;
+  return changed;
+}
+
+/**
+ * Pick the account new sessions go to first, or clear every pick (null) so
+ * they follow the routing mode again. Returns whether the config changed.
+ *
+ * One pick per platform: Claude and Codex are separate plans, so choosing a
+ * Claude account leaves a Codex pick standing and replaces only the Claude one.
+ * Stored on the account's own entry, like `priority` and `disabled`, so it
+ * follows the entry through renames and reloads.
+ * @param {Record<string, any>} config
+ * @param {Record<string, any>|null} account  an entry of config.accounts, or null to clear
+ */
+export function setPreferredAccount(config, account) {
+  const accounts = Array.isArray(config.accounts) ? config.accounts : [];
+  let changed = false;
+  const clear = (/** @type {Record<string, any>} */ a) => {
+    if (a && 'preferred' in a) { delete a.preferred; changed = true; }
+  };
+  if (account === null) {
+    accounts.forEach(clear);
+    return changed;
+  }
+  if (!account || !accounts.includes(account)) throw new ConfigOpError('That account is not in the config.');
+  if (account.disabled) {
+    throw new ConfigOpError(`"${account.name}" is disabled, so nothing is sent to it. Enable it first: aipool enable "${account.name}"`);
+  }
+  const provider = providerOf(account);
+  for (const a of accounts) if (a !== account && providerOf(a) === provider) clear(a);
+  if (account.preferred !== true) { account.preferred = true; changed = true; }
   return changed;
 }
 

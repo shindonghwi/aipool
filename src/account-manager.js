@@ -271,6 +271,10 @@ function makeAccount(acct, index) {
     hasClaudeMax: acct.hasClaudeMax ?? null,
     hasClaudePro: acct.hasClaudePro ?? null,
     priority: acct.priority || 0,
+    // The operator's pick for where new sessions go first (`aipool prefer`).
+    // It stands in for the expiry band while the account can serve, and is not
+    // `priority`: that one also pulls running sessions off their account.
+    preferred: acct.preferred === true,
     // Where this account sits in the list the TUI draws, arranged by the
     // operator from the settings screen. Presentation only: nothing but
     // _displayOrder in tui.js reads it, and it is emphatically NOT `priority`
@@ -1045,7 +1049,8 @@ export class AccountManager {
         if (!next || next.index === current.index) this._noteHeldRollover(current, model, advisorModel, exclude);
         if (next) return next;
       }
-      const betterExists = this._preemptedBy(current, model, advisorModel, exclude);
+      const betterExists = this._preemptedBy(current, model, advisorModel, exclude)
+        || this._preferredElsewhere(current, model, advisorModel, exclude);
       if (betterExists) return this._selectNext(exclude, model, advisorModel);
       return current;
     }
@@ -2574,9 +2579,29 @@ export class AccountManager {
    * @returns {Array<Record<string, any>>}
    */
   _bandedCandidates(exclude = null, model = null, advisorModel = null) {
-    return this._topPressureBand(
-      this.accounts.filter(a => !exclude?.has(a.index) && this._isAvailable(a, model, advisorModel)),
-      model);
+    const eligible = this.accounts.filter(a => !exclude?.has(a.index) && this._isAvailable(a, model, advisorModel));
+    // The operator's pick (`aipool prefer`) is the whole set while it can
+    // serve this request. Out of reach — spent, throttled, broken, or barred
+    // for this model — it is not in `eligible`, and the band below decides as
+    // it does with nothing picked. `exclude` already holds the other
+    // provider's subscriptions, so a pick never reaches across platforms.
+    const preferred = eligible.filter(a => a.preferred);
+    if (preferred.length) return preferred;
+    return this._topPressureBand(eligible, model);
+  }
+
+  /**
+   * Whether the operator's pick could take this request in place of `account`.
+   * For the cursor walk, where every request follows one account and nothing
+   * else would move it onto the pick short of that account running out.
+   * @param {Record<string, any>} account
+   * @param {any} [model]
+   * @param {any} [advisorModel]
+   * @param {Set<number>|null} [exclude]
+   */
+  _preferredElsewhere(account, model = null, advisorModel = null, exclude = null) {
+    if (account.preferred) return false;
+    return this.accounts.some(a => a.preferred && !exclude?.has(a.index) && this._isAvailable(a, model, advisorModel));
   }
 
   /**
@@ -4444,6 +4469,7 @@ export class AccountManager {
         provider: providerOf(a),
         orgName: a.orgName || null,
         priority: a.priority || 0,
+        preferred: a.preferred === true,
         // The attached TUI spreads these fields onto its own account objects
         // and sorts its rows by this one, so without it `aipool attach`
         // draws array order beside a server TUI drawing the arrangement.

@@ -178,6 +178,29 @@ test('expiry routing, when on, is named in the header', () => {
   assert.match(render(status({ expiryRouting: { enabled: true, tolerance: 1.5 } })), /spending soonest-expiring quota first/);
 });
 
+// `aipool prefer`: the operator's pick outranks the routing mode for new
+// sessions, so it is what the header names, and its card carries the mark.
+test('a picked account is named in the header in place of the routing mode', () => {
+  const s = status({ expiryRouting: { enabled: true, tolerance: 1.5 } });
+  s.accounts[3].preferred = true;
+  const out = render(s);
+  assert.match(out, /2 sessions active · new sessions to c@example\.com first · up 5m/);
+  assert.doesNotMatch(out, /soonest-expiring/);
+  assert.match(rowOf(out, 'c'), /ready · preferred$/);
+  assert.doesNotMatch(rowOf(out, 'b'), /preferred/);
+});
+
+test('the mark stays on a picked account that is out for now, and a disabled one is not a pick', () => {
+  const s = status();
+  s.accounts[1].preferred = true; // at its weekly limit
+  assert.match(rowOf(render(s), 'a'), /limit reached · back in 2d4h · preferred$/);
+  s.accounts[1].preferred = false;
+  s.accounts[0].preferred = true; // disabled
+  const out = render(s);
+  assert.doesNotMatch(out, /new sessions to/);
+  assert.doesNotMatch(rowOf(out, 'off'), /preferred/);
+});
+
 test('a pool with both providers lists each under its own heading', () => {
   const s = status();
   s.accounts.push(

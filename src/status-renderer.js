@@ -233,7 +233,11 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
   if (status.sessions) head.push(`${status.sessions.active || 0} session${status.sessions.active === 1 ? '' : 's'} active`);
   // The one routing choice that changes which account a reader should expect
   // new work on, so it is named here rather than left to -v.
-  if (status.expiryRouting?.enabled) head.push(paint.cyan('spending soonest-expiring quota first'));
+  // The operator's pick (`aipool prefer`) is where new sessions go while it
+  // can serve, ahead of whatever the routing mode would have chosen.
+  const picked = all.filter((/** @type {any} */ a) => a?.preferred && !a.disabled).map((/** @type {any} */ a) => nameText(a.name));
+  if (picked.length) head.push(paint.cyan(`new sessions to ${picked.join(', ')} first`));
+  else if (status.expiryRouting?.enabled) head.push(paint.cyan('spending soonest-expiring quota first'));
   if (status.server?.startedAt || status.server?.uptimeSeconds != null) head.push(paint.dim(formatServerSummary(status.server, now)));
   lines.push(head.join(sep));
 
@@ -594,6 +598,9 @@ function compactRow(account, status, now) {
   } else {
     row.state = withOwn('ready');
   }
+  // Beside whatever the account is doing, since the pick holds through all of
+  // it: an account that is out for now is still where sessions go once it is back.
+  if (account.preferred && !account.disabled) row.state = `${row.state} · preferred`;
   return row;
 }
 
@@ -938,7 +945,7 @@ function renderAccountHeader(account, currentAccount, paint, now, followSessions
     ? ` ${paint.dim(`${sessions} sess${formatSessionBuckets(account.sessionsByBucket)}`)}`
     : '';
   const provider = showProvider ? `${PROVIDERS[providerOf(account)].label}, ` : '';
-  return `${marker} ${shown} ${paint.dim(`(${provider}${safeLine(account.type, 16)}, prio ${account.priority || 0})`)} ${status}${org}${sess}`;
+  return `${marker} ${shown} ${paint.dim(`(${provider}${safeLine(account.type, 16)}, prio ${account.priority || 0}${account.preferred ? ', preferred' : ''})`)} ${status}${org}${sess}`;
 }
 
 // "2 active / 3 known · distributing" — the running-sessions readout. While a

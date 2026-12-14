@@ -187,6 +187,8 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     }
     if (diskAcct.name && mgr.name !== diskAcct.name) mgr.name = diskAcct.name;
     if (diskAcct.priority != null && mgr.priority !== diskAcct.priority) mgr.priority = diskAcct.priority;
+    // `aipool prefer` writes this and the next new session must see it.
+    mgr.preferred = diskAcct.preferred === true;
     // A list position edited on disk applies on reload for the same reason a
     // priority edit does, and `null` rather than `??` so deleting the field
     // puts the account back among the unplaced instead of leaving it stuck at
@@ -241,6 +243,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
       if (typeof diskAcct.useCredits === 'boolean') cfgAcct.useCredits = diskAcct.useCredits; else delete cfgAcct.useCredits;
       if (diskAcct.useCreditsUntil != null) cfgAcct.useCreditsUntil = diskAcct.useCreditsUntil; else delete cfgAcct.useCreditsUntil;
       if (diskAcct.priority != null) cfgAcct.priority = diskAcct.priority; else delete cfgAcct.priority;
+      if (diskAcct.preferred === true) cfgAcct.preferred = true; else delete cfgAcct.preferred;
       // The TUI's reorder writes this key onto the entry, so after one
       // arrangement every entry carries a value for a hand edit to lose to.
       if (Number.isFinite(diskAcct.displayOrder)) cfgAcct.displayOrder = diskAcct.displayOrder; else delete cfgAcct.displayOrder;

@@ -24,6 +24,7 @@ import {
 import { resolveAccounts, credentialsFileFor, codexEntryReadingAccount } from './resolve-accounts.js';
 import { loginCodex } from './codex-auth.js';
 import { syncAccountsFromDisk, rejectedAccountReimporter } from './sync-accounts.js';
+import { preferRows, pickPreferRow, autoModeText, standingKey } from './prefer.js';
 import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds } from './account-pairing.js';
 import { ensureAccountIds } from './account-id.js';
 import * as alias from './alias.js';
@@ -60,6 +61,7 @@ import {
   setArtifactAccount,
   setDistribution,
   setExpiryRouting,
+  setPreferredAccount,
   setProbeSeconds,
   setThreshold,
   setWarmupSchedule,
@@ -114,6 +116,7 @@ const ARTIFACTS_USAGE = [
 
 const DISTRIBUTE_USAGE = 'Usage: aipool distribute <on|off|adaptive>';
 const EXPIRY_USAGE = 'Usage: aipool expiry [on|off] [--tolerance <ratio >= 1>]';
+const PREFER_USAGE = 'Usage: aipool prefer            choose from a list\n       aipool prefer <account>  that account first\n       aipool prefer auto       back to the routing mode';
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -221,6 +224,10 @@ switch (command) {
     break;
   case 'expiry':
     await expiryCommand();
+    process.exit(0);
+    break;
+  case 'prefer':
+    await preferCommand();
     process.exit(0);
     break;
   case 'route':
@@ -1975,6 +1982,89 @@ async function expiryCommand() {
   if (enabled) await printExpiryOrder(config);
 }
 
+// ── prefer ──────────────────────────────────────────────────
+
+// Where new sessions go first: one account the operator picks, or (auto) the
+// routing mode. With no argument on a terminal the answer is chosen from a
+// list; a name or `auto` is the same change for a script.
+async function preferCommand() {
+  const config = await loadOrCreateConfig();
+  const arg = args[1] && !args[1].startsWith('-') ? args[1] : null;
+  const accounts = Array.isArray(config.accounts) ? config.accounts : [];
+
+  // What a running server knows about each account, for the list and for the
+  // warning below. Without one the list is names alone, which is still enough
+  // to choose from.
+  /** @type {Map<string, Record<string, any>>} */
+  const live = new Map();
+  try {
+    const res = await fetch(`http://localhost:${config.proxy.port}/aipool/status`, {
+      headers: { 'x-api-key': config.proxy.apiKey || '' },
+      signal: AbortSignal.timeout(3_000),
+    });
+    for (const row of (await res.json()).accounts || []) live.set(standingKey(row), row);
+  } catch { /* no server running */ }
+
+  /** @type {Record<string, any>|null} */
+  let choice;
+  if (arg) {
+    if (['auto', 'off', 'none', 'expiry'].includes(arg.toLowerCase())) {
+      choice = null;
+    } else {
+      choice = resolveAccount(accounts, arg, argValue('--org'));
+      if (!choice) {
+        console.error(`Account "${arg}" not found`);
+        process.exit(1);
+      }
+    }
+  } else {
+    const rows = preferRows(config, live);
+    const current = rows.filter(r => r.current && r.entry).map(r => `"${r.label}"`);
+    if (!process.stdin.isTTY || !process.stdout.isTTY || rows.length < 2) {
+      console.log(current.length
+        ? `New sessions go to ${current.join(' and ')} first.`
+        : `Auto: new sessions follow the routing mode (${autoModeText(config)}).`);
+      if (rows.length < 2) console.log('No platform has two accounts to choose between.');
+      else console.log(`\n${PREFER_USAGE}`);
+      return;
+    }
+    const picked = await pickPreferRow(rows, { start: Math.max(0, rows.findIndex(r => r.current)) });
+    if (picked == null) {
+      console.log('No change.');
+      return;
+    }
+    choice = rows[picked].entry;
+  }
+
+  // Applied to a fresh read of the file, under its lock, touching this one
+  // field. The list can sit open for minutes, and writing back the copy loaded
+  // before it would undo every token the server refreshed in the meantime.
+  let changed = false;
+  try {
+    await atomicConfigUpdate((/** @type {Record<string, any>} */ disk) => {
+      const entry = choice && (disk.accounts.find((/** @type {any} */ a) => a?.id && a.id === choice.id)
+        || disk.accounts.find((/** @type {any} */ a) => a?.name === choice.name && providerOf(a) === providerOf(choice)));
+      if (choice && !entry) throw new ConfigOpError(`"${choice.name}" is no longer in the config.`);
+      changed = setPreferredAccount(disk, entry || null);
+    });
+  } catch (err) {
+    if (!(err instanceof ConfigOpError)) throw err;
+    console.error(err.message);
+    process.exit(1);
+  }
+
+  if (!choice) {
+    console.log(`Auto${changed ? '' : ' (unchanged)'}: new sessions follow the routing mode (${autoModeText(config)}).`);
+  } else {
+    console.log(`New sessions go to "${choice.name}" first${changed ? '' : ' (unchanged)'}. Sessions already running stay on their account.`);
+    const row = live.get(standingKey(choice));
+    if (row && (row.status === 'error' || row.unavailable)) {
+      console.error(`Warning: "${choice.name}" cannot serve right now, so the routing mode decides until it can.`);
+    }
+  }
+  await notifyRunningServer(config);
+}
+
 // The order a running server would spend the fleet in right now, by the
 // pressure it publishes: weekly headroom per hour until that window resets.
 /** @param {Record<string, any>} config */
@@ -2521,6 +2611,10 @@ Commands:
   expiry [on|off]     Send new sessions to the account whose weekly quota would
                       expire unspent first (on by default; --tolerance N widens
                       the band; no argument shows the current spend order)
+  prefer [NAME|auto]  Choose the account new sessions go to first, from a list
+                      (no argument), or name it. It holds while that account
+                      can serve; past its limit the routing mode decides again.
+                      'auto' clears the choice. Running sessions are not moved
   probe [off|secs]    Opt-in background quota refresh for idle accounts
                       (off by default; reads usage endpoint, spends no quota)
   warmup [off|secs]   Opt-in: keep idle accounts' 5h timers running by sending
