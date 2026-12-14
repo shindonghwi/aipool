@@ -226,7 +226,7 @@ aipool credits on        # Codex 플랜 한도 이후 구매 크레딧으로 계
 aipool artifacts [name]  # 아티팩트를 올릴 계정 표시/지정(reset으로 기본값: Claude Code 로그인 계정)
 aipool distribute off    # 세션 분산 끄기(기본값은 켜짐, adaptive는 세 번째 모드)
 aipool expiry off        # 만료 임박 쿼터 우선 사용 끄기(기본값은 켜짐)
-aipool prefer            # 새 세션을 먼저 보낼 계정을 목록에서 선택(auto는 만료 임박 순으로 복귀)
+aipool prefer            # 새 세션을 먼저 보낼 계정을 플랫폼별 목록에서 선택(스페이스로 고르고 Apply로 저장)
 aipool probe 300         # 백그라운드 쿼터 갱신 활성화(기본값은 꺼짐)
 aipool warmup 600        # keep-warm 활성화(기본값은 꺼짐, 쿼터 소모)
 aipool warmup reset 15:30 --timezone Europe/Moscow

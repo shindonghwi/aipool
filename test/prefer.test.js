@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { AccountManager } from '../src/account-manager.js';
 import { syncAccountsFromDisk } from '../src/sync-accounts.js';
 import { setPreferredAccount, ConfigOpError } from '../src/config-ops.js';
-import { preferRows, moveHighlight, renderPreferList, pickPreferRow, standingKey } from '../src/prefer.js';
+import { preferRows, preferSummary, savedSelection, selectRow, pendingChanges, moveHighlight, renderPreferList, pickPreferences, standingKey } from '../src/prefer.js';
 
 // `aipool prefer`: the operator picks the account new sessions go to first, in
 // place of the one the routing mode would have chosen. It holds while that
@@ -137,6 +137,17 @@ test('one pick per platform: a new one replaces the old one there and nowhere el
   assert.equal(setPreferredAccount(config, config.accounts[1]), false, 'picking it again changes nothing');
 });
 
+test('auto for one platform clears that platform alone', () => {
+  const config = entries();
+  setPreferredAccount(config, config.accounts[0]);
+  setPreferredAccount(config, config.accounts[2]);
+  assert.equal(setPreferredAccount(config, null, 'codex'), true);
+  assert.deepEqual(picks(config), ['a']);
+  assert.equal(setPreferredAccount(config, null, 'codex'), false);
+  assert.equal(setPreferredAccount(config, null, 'anthropic'), true);
+  assert.deepEqual(picks(config), []);
+});
+
 test('auto clears every pick and leaves no key behind', () => {
   const config = entries();
   setPreferredAccount(config, config.accounts[0]);
@@ -173,33 +184,37 @@ test('a reload applies the pick to the running fleet, and takes it back off', as
 // ── the list ────────────────────────────────────────────────────────────────
 
 const NOW = Date.parse('2026-12-14T00:00:00Z');
+const shape = rows => rows.map(r => [r.provider, r.label, r.current, r.heading]);
 
-test('the list is Auto and then the accounts a pick would matter for', () => {
+test('each platform gets its own Auto row and its accounts, one account or several', () => {
   const config = {
     accounts: [
       { id: '1', name: 'a@example.com', type: 'oauth' },
       { id: '2', name: 'b@example.com', type: 'oauth' },
       { id: '3', name: 'off@example.com', type: 'oauth', disabled: true },
-      // The only Codex account: nothing to put it ahead of.
+      // The only Codex account. Its platform is still answered for itself.
       { id: '4', name: 'a@example.com', type: 'oauth', provider: 'codex' },
     ],
   };
   const live = new Map([
     [standingKey(config.accounts[0]), { quota: { unified7d: 0.71, unified7dReset: NOW + 39 * H } }],
     [standingKey(config.accounts[1]), { status: 'error' }],
-    // Same name, other platform: must not be read as the Claude account's row.
+    // Same name, other platform: each row reads its own account's standing.
     [standingKey(config.accounts[3]), { quota: { unified7d: 0.02, unified7dReset: NOW + 165 * H } }],
   ]);
   const rows = preferRows(config, live, NOW);
-  assert.deepEqual(rows.map(r => [r.label, r.detail, r.current, r.heading]), [
-    ['Auto', 'soonest-expiring quota first', true, null],
-    ['a@example.com', '29% left · resets in 1d15h', false, null],
-    ['b@example.com', 'error, cannot serve until it is logged in again', false, null],
+  assert.deepEqual(rows.map(r => [r.provider, r.label, r.detail, r.current, r.heading]), [
+    ['anthropic', 'Auto', 'soonest-expiring quota first', true, 'Claude'],
+    ['anthropic', 'a@example.com', '29% left · resets in 1d15h', false, null],
+    ['anthropic', 'b@example.com', 'error, cannot serve until it is logged in again', false, null],
+    ['codex', 'Auto', 'soonest-expiring quota first', true, 'Codex'],
+    ['codex', 'a@example.com', '98% left · resets in 6d21h', false, null],
   ]);
   assert.equal(rows[1].entry, config.accounts[0]);
+  assert.equal(rows[4].entry, config.accounts[3]);
 });
 
-test('the pick is marked current, and two platforms each get a heading', () => {
+test('what the config holds is marked current, platform by platform', () => {
   const config = {
     expiryRouting: { enabled: false },
     accounts: [
@@ -208,19 +223,51 @@ test('the pick is marked current, and two platforms each get a heading', () => {
     ],
   };
   const rows = preferRows(config, new Map(), NOW);
-  assert.deepEqual(rows.map(r => [r.label, r.current, r.heading]), [
-    ['Auto', false, null],
-    ['a', false, 'Claude'], ['b', true, null],
-    ['x', false, 'Codex'], ['y', false, null],
+  assert.deepEqual(shape(rows), [
+    ['anthropic', 'Auto', false, 'Claude'], ['anthropic', 'a', false, null], ['anthropic', 'b', true, null],
+    ['codex', 'Auto', true, 'Codex'], ['codex', 'x', false, null], ['codex', 'y', false, null],
   ]);
   assert.equal(rows[0].detail, 'no account first', 'what auto means with expiry routing off');
+  assert.deepEqual(preferSummary(config), [
+    'Claude: new sessions go to "b" first',
+    'Codex: auto (no account first)',
+  ]);
 });
 
-test('a lone account is listed when it is the pick, so the pick can be seen and undone', () => {
-  const config = { accounts: [{ id: '1', name: 'only', type: 'oauth', preferred: true }] };
-  assert.deepEqual(preferRows(config, new Map(), NOW).map(r => r.label), ['Auto', 'only']);
-  delete config.accounts[0].preferred;
-  assert.deepEqual(preferRows(config, new Map(), NOW).map(r => r.label), ['Auto']);
+test('a platform with no enabled account is not listed', () => {
+  const config = { accounts: [{ id: '1', name: 'x', type: 'oauth', provider: 'codex' }, { id: '2', name: 'gone', type: 'oauth', disabled: true }] };
+  assert.deepEqual(shape(preferRows(config, new Map(), NOW)), [['codex', 'Auto', true, 'Codex'], ['codex', 'x', false, null]]);
+  assert.deepEqual(preferRows({ accounts: [] }), []);
+});
+
+// ── marking rows ────────────────────────────────────────────────────────────
+
+const twoPlatforms = () => preferRows({
+  accounts: [
+    { id: '1', name: 'a', type: 'oauth' }, { id: '2', name: 'b', type: 'oauth', preferred: true },
+    { id: '3', name: 'x', type: 'oauth', provider: 'codex' }, { id: '4', name: 'y', type: 'oauth', provider: 'codex' },
+  ],
+}, new Map(), NOW);
+// rows: 0 Claude Auto · 1 a · 2 b (saved) · 3 Codex Auto (saved) · 4 x · 5 y
+
+test('the list opens marked as the config stands, and a mark replaces only its own platform\'s', () => {
+  const rows = twoPlatforms();
+  const saved = savedSelection(rows);
+  assert.deepEqual([...saved], [['anthropic', 2], ['codex', 3]]);
+  assert.equal(pendingChanges(rows, saved), 0);
+
+  const codex = selectRow(saved, rows, 5);
+  assert.deepEqual([...codex], [['anthropic', 2], ['codex', 5]], 'the Claude mark is untouched');
+  assert.equal(pendingChanges(rows, codex), 1);
+  assert.deepEqual([...saved], [['anthropic', 2], ['codex', 3]], 'marking does not edit the map it was given');
+
+  const both = selectRow(codex, rows, 0);
+  assert.deepEqual([...both], [['anthropic', 0], ['codex', 5]]);
+  assert.equal(pendingChanges(rows, both), 2);
+  // Marked back to what is saved, it is no longer a change.
+  assert.equal(pendingChanges(rows, selectRow(both, rows, 2)), 1);
+  // Apply is not a row.
+  assert.equal(selectRow(both, rows, rows.length), both);
 });
 
 test('the highlight moves with the arrows and wraps at both ends', () => {
@@ -229,25 +276,34 @@ test('the highlight moves with the arrows and wraps at both ends', () => {
   assert.equal(moveHighlight(0, { name: 'up' }, 3), 2);
   assert.equal(moveHighlight(1, { name: 'k' }, 3), 0);
   assert.equal(moveHighlight(1, { name: 'j' }, 3), 2);
+  assert.equal(moveHighlight(0, { name: 'end' }, 3), 2);
+  assert.equal(moveHighlight(2, { name: 'home' }, 3), 0);
   assert.equal(moveHighlight(1, { name: 'x' }, 3), 1);
   assert.equal(moveHighlight(1, undefined, 3), 1);
 });
 
-test('the list draws one line per row, with the highlight and the current choice marked', () => {
-  const rows = [
-    { id: null, entry: null, label: 'Auto', detail: 'soonest-expiring quota first', current: true, heading: null },
-    { id: '1', entry: {}, label: 'a@example.com', detail: '29% left', current: false, heading: null },
-    { id: '2', entry: {}, label: 'b@example.com', detail: '', current: false, heading: null },
-  ];
-  assert.deepEqual(renderPreferList(rows, 1), [
+test('the list shows each platform\'s mark, and Apply says how much would change', () => {
+  const rows = twoPlatforms();
+  const marked = selectRow(savedSelection(rows), rows, 4);
+  assert.deepEqual(renderPreferList(rows, 4, marked), [
     'New sessions go to:',
     '',
-    '  Auto           soonest-expiring quota first · current',
-    '❯ a@example.com  29% left',
-    '  b@example.com',
+    '  Claude',
+    '    ○ Auto  soonest-expiring quota first',
+    '    ○ a',
+    '    ● b     current',
+    '  Codex',
+    '    ○ Auto  soonest-expiring quota first · current',
+    '❯   ● x',
+    '    ○ y',
     '',
-    '↑/↓ move · enter apply · q cancel',
+    '    [ Apply ]  1 change',
+    '',
+    '↑/↓ move · space select · enter on Apply to save · q cancel',
   ]);
+  const onApply = renderPreferList(rows, rows.length, savedSelection(rows));
+  assert.equal(onApply[11], '❯   [ Apply ]  no changes');
+  assert.equal(onApply[5], '    ● b     current');
 });
 
 // A stream that takes keys the way a terminal hands them over.
@@ -256,25 +312,51 @@ function terminal() {
   const modes = [];
   input.setRawMode = on => { modes.push(on); input.isRaw = on; };
   const output = new PassThrough();
-  output.resume();
-  return { input, output, modes };
+  let screen = '';
+  output.on('data', chunk => { screen += chunk; });
+  return { input, output, modes, lastFrame: () => screen.slice(screen.lastIndexOf('New sessions go to:')) };
 }
 const DOWN = '\x1b[B';
 const UP = '\x1b[A';
-const threeRows = () => ['Auto', 'a', 'b'].map((label, i) => ({ id: i ? String(i) : null, entry: i ? {} : null, label, detail: '', current: i === 0, heading: null }));
+const END = '\x1b[F';
+const labels = picked => picked && picked.map(r => `${r.provider}:${r.label}`);
 
-test('arrows then enter choose a row, and the terminal is put back', async () => {
-  const { input, output, modes } = terminal();
-  const chosen = pickPreferRow(threeRows(), { input, output });
-  for (const key of [DOWN, DOWN, UP, '\r']) input.write(key);
-  assert.equal(await chosen, 1);
-  assert.deepEqual(modes, [true, false]);
+test('space marks a row and shows it at once; nothing is chosen until Apply', async () => {
+  const { input, output, modes, lastFrame } = terminal();
+  const rows = twoPlatforms();
+  const chosen = pickPreferences(rows, { input, output });
+  let settled = false;
+  chosen.then(() => { settled = true; });
+
+  // Opens on the Claude mark (b). Up one to `a`, space.
+  input.write(UP);
+  input.write(' ');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(lastFrame(), /❯ {3}● a\n {4}○ b {5}current/, 'the mark moved to a, on screen');
+  assert.match(lastFrame(), /\[ Apply \] {2}1 change/);
+  assert.equal(settled, false, 'marking saves nothing');
+
+  // Down to Codex y, space; then Apply, enter.
+  for (const key of [DOWN, DOWN, DOWN, DOWN, ' ', DOWN, '\r']) input.write(key);
+  assert.deepEqual(labels(await chosen), ['anthropic:a', 'codex:y']);
+  assert.deepEqual(modes, [true, false], 'the terminal is put back');
+});
+
+test('enter on a row marks it like space, and only Apply ends the list', async () => {
+  const { input, output } = terminal();
+  const chosen = pickPreferences(twoPlatforms(), { input, output });
+  // On b. Enter there, then on Codex Auto, changes nothing and does not apply.
+  for (const key of ['\r', DOWN, '\r', END, ' ']) input.write(key);
+  const picked = await chosen;
+  assert.deepEqual(labels(picked), ['anthropic:b', 'codex:Auto']);
+  assert.equal(picked.every(r => r.current), true, 'the answer the config already holds');
 });
 
 test('q, escape and ctrl-c all back out without choosing', async () => {
   for (const key of ['q', '\x1b', '\x03']) {
     const { input, output, modes } = terminal();
-    const chosen = pickPreferRow(threeRows(), { input, output, start: 2 });
+    const chosen = pickPreferences(twoPlatforms(), { input, output });
+    input.write(' ');
     input.write(key);
     assert.equal(await chosen, null, JSON.stringify(key));
     assert.deepEqual(modes, [true, false]);
@@ -313,8 +395,9 @@ function runCli(configPath, cliArgs) {
 }
 
 const stored = async path => JSON.parse(await readFile(path, 'utf8')).accounts;
+const storedPicks = async path => (await stored(path)).filter(a => a.preferred).map(a => a.name);
 
-test('prefer NAME stores the pick, prefer auto clears it, and nothing else in the entry moves', async (t) => {
+test('prefer NAME stores the pick and nothing else in the entry moves', async (t) => {
   const path = await withConfig(t, [
     { name: 'a@example.com', type: 'oauth', accessToken: 'tok-a', refreshToken: 'ref-a', expiresAt: 1, priority: 2 },
     { name: 'b@example.com', type: 'oauth', accessToken: 'tok-b', refreshToken: 'ref-b', expiresAt: 2 },
@@ -322,25 +405,49 @@ test('prefer NAME stores the pick, prefer auto clears it, and nothing else in th
 
   const set = await runCli(path, ['prefer', 'b@example.com']);
   assert.equal(set.code, 0, set.stderr);
-  assert.match(set.stdout, /New sessions go to "b@example\.com" first\. Sessions already running stay on their account\./);
-  let accounts = await stored(path);
+  assert.match(set.stdout, /^Claude: new sessions go to "b@example\.com" first$/m);
+  assert.match(set.stdout, /^Sessions already running stay on their account\.$/m);
+  const accounts = await stored(path);
   assert.deepEqual(accounts.map(a => a.preferred), [undefined, true]);
   assert.deepEqual(accounts.map(a => [a.accessToken, a.refreshToken, a.expiresAt, a.priority]),
     [['tok-a', 'ref-a', 1, 2], ['tok-b', 'ref-b', 2, undefined]]);
 
-  // Not a terminal: no list, the current choice and how to change it.
-  const show = await runCli(path, ['prefer']);
-  assert.match(show.stdout, /New sessions go to "b@example\.com" first\./);
-  assert.match(show.stdout, /aipool prefer auto/);
-
-  const auto = await runCli(path, ['prefer', 'auto']);
-  assert.equal(auto.code, 0, auto.stderr);
-  assert.match(auto.stdout, /Auto: new sessions follow the routing mode \(soonest-expiring quota first\)\./);
-  accounts = await stored(path);
-  assert.equal(accounts.some(a => 'preferred' in a), false);
+  const again = await runCli(path, ['prefer', 'b@example.com']);
+  assert.match(again.stdout, /^No change\.$/m);
 });
 
-test('prefer refuses an unknown account and a disabled one', async (t) => {
+test('each platform is set and cleared on its own from the command line', async (t) => {
+  const path = await withConfig(t, [
+    { name: 'a@example.com', type: 'oauth', accessToken: 't' },
+    { name: 'b@example.com', type: 'oauth', accessToken: 't' },
+    { name: 'x@example.com', type: 'oauth', provider: 'codex', accessToken: 't' },
+    { name: 'y@example.com', type: 'oauth', provider: 'codex', accessToken: 't' },
+  ]);
+  await runCli(path, ['prefer', 'b@example.com']);
+  await runCli(path, ['prefer', 'y@example.com']);
+  assert.deepEqual(await storedPicks(path), ['b@example.com', 'y@example.com']);
+
+  // Not a terminal: no list. Where each platform stands, and how to change it.
+  const show = await runCli(path, ['prefer']);
+  assert.equal(show.code, 0, show.stderr);
+  assert.match(show.stdout, /^Claude: new sessions go to "b@example\.com" first\nCodex: new sessions go to "y@example\.com" first\n/);
+  assert.match(show.stdout, /aipool prefer auto \[platform\]/);
+
+  const codex = await runCli(path, ['prefer', 'auto', 'codex']);
+  assert.equal(codex.code, 0, codex.stderr);
+  assert.match(codex.stdout, /^Claude: new sessions go to "b@example\.com" first\nCodex: auto \(soonest-expiring quota first\)$/m);
+  assert.deepEqual(await storedPicks(path), ['b@example.com']);
+
+  // By its label too, and then everything at once.
+  await runCli(path, ['prefer', 'x@example.com']);
+  await runCli(path, ['prefer', 'auto', 'Claude']);
+  assert.deepEqual(await storedPicks(path), ['x@example.com']);
+  const all = await runCli(path, ['prefer', 'auto']);
+  assert.match(all.stdout, /^Claude: auto \(soonest-expiring quota first\)\nCodex: auto \(soonest-expiring quota first\)$/m);
+  assert.equal((await stored(path)).some(a => 'preferred' in a), false);
+});
+
+test('prefer refuses an unknown account, a disabled one, and a platform it does not route', async (t) => {
   const path = await withConfig(t, [
     { name: 'a@example.com', type: 'oauth', accessToken: 't' },
     { name: 'off@example.com', type: 'oauth', accessToken: 't', disabled: true },
@@ -352,5 +459,9 @@ test('prefer refuses an unknown account and a disabled one', async (t) => {
   const disabled = await runCli(path, ['prefer', 'off@example.com']);
   assert.equal(disabled.code, 1);
   assert.match(disabled.stderr, /is disabled/);
+
+  const platform = await runCli(path, ['prefer', 'auto', 'antigravity']);
+  assert.equal(platform.code, 1);
+  assert.match(platform.stderr, /Usage: aipool prefer/);
   assert.equal((await stored(path)).some(a => 'preferred' in a), false);
 });

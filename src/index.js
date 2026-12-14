@@ -24,7 +24,7 @@ import {
 import { resolveAccounts, credentialsFileFor, codexEntryReadingAccount } from './resolve-accounts.js';
 import { loginCodex } from './codex-auth.js';
 import { syncAccountsFromDisk, rejectedAccountReimporter } from './sync-accounts.js';
-import { preferRows, pickPreferRow, autoModeText, standingKey } from './prefer.js';
+import { preferRows, preferSummary, pickPreferences, standingKey } from './prefer.js';
 import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds } from './account-pairing.js';
 import { ensureAccountIds } from './account-id.js';
 import * as alias from './alias.js';
@@ -42,7 +42,7 @@ import { SxManager } from './sx.js';
 import { autoUpdate, checkForUpdate, currentVersion, resolveVersionLabel, runUpdate, installKind, updateAvailableFromCache, PKG_NAME, isPrivateBuild } from './updater.js';
 import { renderStatus, renderStatusCompact, formatPercent } from './status-renderer.js';
 import { creditsLeftText, resetCreditsAside } from './codex-credits.js';
-import { providerOf } from './provider.js';
+import { PROVIDERS, providerOf } from './provider.js';
 import { sanitizeText } from './safe-text.js';
 import { ClientUsageTracker, UsageDimensionTracker } from './client-usage.js';
 import { buildClaudeEnvLines, bypassesAllHosts, claudeLaunchArgs, clearSelfProxyEnvLines, encodePinComponent, mergeNoProxy, resolveClientMode } from './claude-env.js';
@@ -116,7 +116,11 @@ const ARTIFACTS_USAGE = [
 
 const DISTRIBUTE_USAGE = 'Usage: aipool distribute <on|off|adaptive>';
 const EXPIRY_USAGE = 'Usage: aipool expiry [on|off] [--tolerance <ratio >= 1>]';
-const PREFER_USAGE = 'Usage: aipool prefer            choose from a list\n       aipool prefer <account>  that account first\n       aipool prefer auto       back to the routing mode';
+const PREFER_USAGE = [
+  'Usage: aipool prefer                  choose per platform from a list',
+  '       aipool prefer <account>        that account first, on its platform',
+  '       aipool prefer auto [platform]  back to the routing mode (claude, codex; both when omitted)',
+].join('\n');
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -1984,9 +1988,10 @@ async function expiryCommand() {
 
 // ── prefer ──────────────────────────────────────────────────
 
-// Where new sessions go first: one account the operator picks, or (auto) the
-// routing mode. With no argument on a terminal the answer is chosen from a
-// list; a name or `auto` is the same change for a script.
+// Where new sessions go first, answered per platform: one account the operator
+// picks, or (auto) the routing mode. With no argument on a terminal the answer
+// is marked in a list and saved with Apply; a name or `auto` is the same change
+// for a script.
 async function preferCommand() {
   const config = await loadOrCreateConfig();
   const arg = args[1] && !args[1].startsWith('-') ? args[1] : null;
@@ -2005,47 +2010,60 @@ async function preferCommand() {
     for (const row of (await res.json()).accounts || []) live.set(standingKey(row), row);
   } catch { /* no server running */ }
 
-  /** @type {Record<string, any>|null} */
-  let choice;
-  if (arg) {
-    if (['auto', 'off', 'none', 'expiry'].includes(arg.toLowerCase())) {
-      choice = null;
-    } else {
-      choice = resolveAccount(accounts, arg, argValue('--org'));
-      if (!choice) {
-        console.error(`Account "${arg}" not found`);
-        process.exit(1);
-      }
+  // One answer per platform named: its account, or null for auto.
+  /** @type {Array<{ provider: string, entry: Record<string, any>|null }>} */
+  let choices;
+  if (arg && ['auto', 'off', 'none'].includes(arg.toLowerCase())) {
+    const which = args[2] && !args[2].startsWith('-') ? args[2].toLowerCase() : null;
+    const ids = /** @type {Array<keyof typeof PROVIDERS>} */ (Object.keys(PROVIDERS));
+    const provider = which ? ids.find(id => id === which || PROVIDERS[id].label.toLowerCase() === which) : null;
+    if (which && !provider) {
+      console.error(PREFER_USAGE);
+      process.exit(1);
     }
+    choices = (provider ? [provider] : ids).map(id => ({ provider: id, entry: null }));
+  } else if (arg) {
+    const entry = resolveAccount(accounts, arg, argValue('--org'));
+    if (!entry) {
+      console.error(`Account "${arg}" not found`);
+      process.exit(1);
+    }
+    choices = [{ provider: providerOf(entry), entry }];
   } else {
     const rows = preferRows(config, live);
-    const current = rows.filter(r => r.current && r.entry).map(r => `"${r.label}"`);
-    if (!process.stdin.isTTY || !process.stdout.isTTY || rows.length < 2) {
-      console.log(current.length
-        ? `New sessions go to ${current.join(' and ')} first.`
-        : `Auto: new sessions follow the routing mode (${autoModeText(config)}).`);
-      if (rows.length < 2) console.log('No platform has two accounts to choose between.');
-      else console.log(`\n${PREFER_USAGE}`);
+    if (!rows.length) {
+      console.log('No accounts to choose from.');
       return;
     }
-    const picked = await pickPreferRow(rows, { start: Math.max(0, rows.findIndex(r => r.current)) });
-    if (picked == null) {
+    if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      for (const line of preferSummary(config)) console.log(line);
+      console.log(`\n${PREFER_USAGE}`);
+      return;
+    }
+    const picked = await pickPreferences(rows);
+    // Apply with every mark where it was is the same answer as backing out.
+    if (!picked || picked.every(r => r.current)) {
       console.log('No change.');
       return;
     }
-    choice = rows[picked].entry;
+    choices = picked.map(r => ({ provider: r.provider, entry: r.entry }));
   }
 
   // Applied to a fresh read of the file, under its lock, touching this one
   // field. The list can sit open for minutes, and writing back the copy loaded
   // before it would undo every token the server refreshed in the meantime.
+  // Every platform's answer lands in the one write, or none does.
   let changed = false;
+  /** @type {Record<string, any>} */
+  let saved = config;
   try {
-    await atomicConfigUpdate((/** @type {Record<string, any>} */ disk) => {
-      const entry = choice && (disk.accounts.find((/** @type {any} */ a) => a?.id && a.id === choice.id)
-        || disk.accounts.find((/** @type {any} */ a) => a?.name === choice.name && providerOf(a) === providerOf(choice)));
-      if (choice && !entry) throw new ConfigOpError(`"${choice.name}" is no longer in the config.`);
-      changed = setPreferredAccount(disk, entry || null);
+    saved = await atomicConfigUpdate((/** @type {Record<string, any>} */ disk) => {
+      for (const { provider, entry } of choices) {
+        const own = entry && (disk.accounts.find((/** @type {any} */ a) => a?.id && a.id === entry.id)
+          || disk.accounts.find((/** @type {any} */ a) => a?.name === entry.name && providerOf(a) === provider));
+        if (entry && !own) throw new ConfigOpError(`"${entry.name}" is no longer in the config.`);
+        if (setPreferredAccount(disk, own || null, provider)) changed = true;
+      }
     });
   } catch (err) {
     if (!(err instanceof ConfigOpError)) throw err;
@@ -2053,13 +2071,13 @@ async function preferCommand() {
     process.exit(1);
   }
 
-  if (!choice) {
-    console.log(`Auto${changed ? '' : ' (unchanged)'}: new sessions follow the routing mode (${autoModeText(config)}).`);
-  } else {
-    console.log(`New sessions go to "${choice.name}" first${changed ? '' : ' (unchanged)'}. Sessions already running stay on their account.`);
-    const row = live.get(standingKey(choice));
+  if (!changed) console.log('No change.');
+  for (const line of preferSummary(saved)) console.log(line);
+  if (changed && choices.some(c => c.entry)) console.log('Sessions already running stay on their account.');
+  for (const { entry } of choices) {
+    const row = entry && live.get(standingKey(entry));
     if (row && (row.status === 'error' || row.unavailable)) {
-      console.error(`Warning: "${choice.name}" cannot serve right now, so the routing mode decides until it can.`);
+      console.error(`Warning: "${entry.name}" cannot serve right now, so the routing mode decides until it can.`);
     }
   }
   await notifyRunningServer(config);
@@ -2611,10 +2629,12 @@ Commands:
   expiry [on|off]     Send new sessions to the account whose weekly quota would
                       expire unspent first (on by default; --tolerance N widens
                       the band; no argument shows the current spend order)
-  prefer [NAME|auto]  Choose the account new sessions go to first, from a list
-                      (no argument), or name it. It holds while that account
-                      can serve; past its limit the routing mode decides again.
-                      'auto' clears the choice. Running sessions are not moved
+  prefer [NAME|auto]  Choose, per platform, the account new sessions go to
+                      first. No argument lists Auto and the accounts under
+                      each platform: space marks one, Apply saves. It holds
+                      while that account can serve; past its limit the routing
+                      mode decides again. 'auto [claude|codex]' clears the
+                      choice. Running sessions are not moved
   probe [off|secs]    Opt-in background quota refresh for idle accounts
                       (off by default; reads usage endpoint, spends no quota)
   warmup [off|secs]   Opt-in: keep idle accounts' 5h timers running by sending

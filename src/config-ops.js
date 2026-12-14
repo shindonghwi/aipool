@@ -269,32 +269,35 @@ export function setExpiryRouting(config, { enabled, tolerance }) {
 }
 
 /**
- * Pick the account new sessions go to first, or clear every pick (null) so
- * they follow the routing mode again. Returns whether the config changed.
+ * Pick the account new sessions go to first on its platform, or clear the
+ * pick (null) so they follow the routing mode again. Returns whether the
+ * config changed.
  *
  * One pick per platform: Claude and Codex are separate plans, so choosing a
  * Claude account leaves a Codex pick standing and replaces only the Claude one.
+ * Clearing takes the platform to clear, and clears every platform without one.
  * Stored on the account's own entry, like `priority` and `disabled`, so it
  * follows the entry through renames and reloads.
  * @param {Record<string, any>} config
  * @param {Record<string, any>|null} account  an entry of config.accounts, or null to clear
+ * @param {string|null} [provider]  with null `account`: the one platform to clear
  */
-export function setPreferredAccount(config, account) {
+export function setPreferredAccount(config, account, provider = null) {
   const accounts = Array.isArray(config.accounts) ? config.accounts : [];
   let changed = false;
   const clear = (/** @type {Record<string, any>} */ a) => {
     if (a && 'preferred' in a) { delete a.preferred; changed = true; }
   };
   if (account === null) {
-    accounts.forEach(clear);
+    for (const a of accounts) if (!provider || providerOf(a) === provider) clear(a);
     return changed;
   }
   if (!account || !accounts.includes(account)) throw new ConfigOpError('That account is not in the config.');
   if (account.disabled) {
     throw new ConfigOpError(`"${account.name}" is disabled, so nothing is sent to it. Enable it first: aipool enable "${account.name}"`);
   }
-  const provider = providerOf(account);
-  for (const a of accounts) if (a !== account && providerOf(a) === provider) clear(a);
+  const own = providerOf(account);
+  for (const a of accounts) if (a !== account && providerOf(a) === own) clear(a);
   if (account.preferred !== true) { account.preferred = true; changed = true; }
   return changed;
 }

@@ -175,20 +175,39 @@ AIPool은 실행 중인 Claude Code 트래픽을 항상 `x-claude-code-session-i
 
 ## 먼저 쓸 계정 직접 고르기
 
-새 세션을 어느 계정으로 먼저 보낼지는 기본적으로 라우팅 모드가 정합니다(기본값은 아래의 만료 압력 라우팅). `aipool prefer`는 그 자리에 직접 고른 계정을 둡니다.
+새 세션을 어느 계정으로 먼저 보낼지는 기본적으로 라우팅 모드가 정합니다(기본값은 아래의 만료 압력 라우팅). `aipool prefer`는 그 자리에 직접 고른 계정을 둡니다. Claude와 Codex는 별개의 플랜이므로 플랫폼마다 따로 정합니다.
 
 ```bash
-aipool prefer                    # 목록에서 방향키로 고르고 Enter로 적용
-aipool prefer <name>             # 이름으로 바로 지정(스크립트용)
-aipool prefer auto               # 선택 해제. 다시 라우팅 모드가 정합니다
+aipool prefer                    # 플랫폼별 목록에서 고르기
+aipool prefer <name>             # 이름으로 바로 지정(그 계정의 플랫폼에 적용, 스크립트용)
+aipool prefer auto               # 모든 플랫폼의 선택 해제. 다시 라우팅 모드가 정합니다
+aipool prefer auto codex         # 한 플랫폼만 해제(claude 또는 codex)
 ```
 
-- 목록의 첫 줄은 `Auto`이고, 그 아래에 계정이 주간 잔량·리셋 시점과 함께 나옵니다. 계정이 하나뿐인 플랫폼과 비활성화한 계정은 고를 것이 없으므로 나오지 않습니다.
+```
+New sessions go to:
+
+  Claude
+    ○ Auto               soonest-expiring quota first · current
+❯   ● work@example.com   80% left · resets in 3d17h
+    ○ home@example.com   96% left · resets in 6d20h
+  Codex
+    ● Auto               soonest-expiring quota first · current
+    ○ me@example.com     98% left · resets in 6d21h
+
+    [ Apply ]  1 change
+
+↑/↓ move · space select · enter on Apply to save · q cancel
+```
+
+- 플랫폼마다 `Auto`와 그 플랫폼의 계정이 주간 잔량·리셋 시점과 함께 나옵니다. 비활성화한 계정은 나오지 않습니다.
+- 방향키로 옮기고 **스페이스**로 고르면 `●` 표시가 바로 옮겨 갑니다. 플랫폼마다 하나만 고를 수 있고, 한 플랫폼에서 고른 것은 다른 플랫폼의 선택을 건드리지 않습니다.
+- 맨 아래 **Apply**에서 Enter를 눌러야 저장됩니다. 그 전에는 아무것도 바뀌지 않으며, `q`로 나가면 취소입니다. 지금 저장된 값은 `current`로 표시됩니다.
 - 고른 계정은 **새 세션**에만 적용됩니다. 진행 중인 세션은 캐시가 있는 지금 계정에 그대로 남습니다. 진행 중인 세션까지 옮기려면 `aipool priority <name> --first`를 쓰세요.
 - 고른 계정이 전환 임계값을 넘거나, 레이트 리밋에 걸리거나, 오류 상태가 되면 그동안은 라우팅 모드가 정하고, 다시 쓸 수 있게 되면 그 계정으로 돌아갑니다.
-- 플랫폼마다 하나씩 고를 수 있습니다. Claude 계정을 골라도 Codex 쪽 선택은 그대로입니다. `auto`는 모두 해제합니다.
 - 설정 파일에는 해당 계정 항목의 `"preferred": true`로 저장되고, 실행 중인 서버에 바로 적용됩니다. `aipool status` 헤더에 `new sessions to <name> first`로, 계정 카드에 `preferred`로 표시됩니다.
 - 세션 분산을 끈 경우에는 모든 요청이 한 계정(커서)을 따르므로, 고른 계정으로 커서가 옮겨 갑니다.
+- Antigravity는 AIPool이 라우팅하지 않으므로 목록에 없습니다.
 
 ## 만료 압력 라우팅
 
