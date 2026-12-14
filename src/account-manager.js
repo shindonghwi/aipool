@@ -10,6 +10,7 @@ import { ROLLOVER_MIN_JUMP_MS, remapHeld, findHeld, dropHeld, newObservation } f
 import { decideBand, pressureOf, pressureRank, assertNever } from './band-decision.js';
 import { BurnRateLearner, ConcurrencyLearner, scoreCandidate } from './adaptive-distribution.js';
 import { safeLine } from './safe-text.js';
+import { planEnded } from './plan-standing.js';
 /** @typedef {import('./session-tracker.js').Observation} Observation */
 
 // Re-exported for callers that import these model helpers from here.
@@ -2593,9 +2594,28 @@ export class AccountManager {
     // for this model — it is not in `eligible`, and the band below decides as
     // it does with nothing picked. `exclude` already holds the other
     // provider's subscriptions, so a pick never reaches across platforms.
-    const preferred = eligible.filter(a => a.preferred);
+    const preferred = eligible.filter(a => this._isPick(a));
     if (preferred.length) return preferred;
     return this._topPressureBand(eligible, model);
+  }
+
+  /**
+   * Whether this account is the operator's pick as routing follows it: picked,
+   * and on a plan upstream has not called over.
+   *
+   * An ended plan is the one way a pick is out of reach that `_isAvailable`
+   * does not see. Upstream refuses the account's requests with a 403, which
+   * holds it out for a few minutes, and then it reads available again: its
+   * status is `active` and its last quota figures have headroom. As the pick
+   * it was the whole candidate set each time that hold lapsed, so new sessions
+   * were sent back to it every few minutes to be refused again, for as long as
+   * the plan stayed ended. Set aside here, the routing mode decides as it does
+   * with nothing picked, and the pick is followed again once the plan is
+   * taken up: the flag itself is never cleared.
+   * @param {Record<string, any>} account
+   */
+  _isPick(account) {
+    return account.preferred === true && !planEnded(account);
   }
 
   /**
@@ -2608,8 +2628,8 @@ export class AccountManager {
    * @param {Set<number>|null} [exclude]
    */
   _preferredElsewhere(account, model = null, advisorModel = null, exclude = null) {
-    if (account.preferred) return false;
-    return this.accounts.some(a => a.preferred && !exclude?.has(a.index) && this._isAvailable(a, model, advisorModel));
+    if (this._isPick(account)) return false;
+    return this.accounts.some(a => this._isPick(a) && !exclude?.has(a.index) && this._isAvailable(a, model, advisorModel));
   }
 
   /**

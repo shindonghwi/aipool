@@ -205,6 +205,7 @@ New sessions go to:
 - 맨 아래 **Apply**에서 Enter를 눌러야 저장됩니다. 그 전에는 아무것도 바뀌지 않으며, `q`로 나가면 취소입니다. 지금 저장된 값은 `current`로 표시됩니다.
 - 고른 계정은 **새 세션**에만 적용됩니다. 진행 중인 세션은 캐시가 있는 지금 계정에 그대로 남습니다. 진행 중인 세션까지 옮기려면 `aipool priority <name> --first`를 쓰세요.
 - 고른 계정이 전환 임계값을 넘거나, 레이트 리밋에 걸리거나, 오류 상태가 되면 그동안은 라우팅 모드가 정하고, 다시 쓸 수 있게 되면 그 계정으로 돌아갑니다.
+- 고른 계정의 구독이 끝나면(해지·미결제) 계정을 빼지 않아도 그동안은 `Auto`와 똑같이 라우팅 모드가 정합니다. 설정의 `preferred`는 그대로 두므로 다시 구독하면 그 계정으로 돌아갑니다. 그동안 `aipool status` 헤더는 그 계정을 가리키지 않고, `Needs attention`에 `picked for new sessions, which follow Auto until it is back`으로 표시됩니다.
 - 설정 파일에는 해당 계정 항목의 `"preferred": true`로 저장되고, 실행 중인 서버에 바로 적용됩니다. `aipool status` 헤더에 `new sessions to <name> first`로, 계정 카드에 `preferred`로 표시됩니다.
 - 세션 분산을 끈 경우에는 모든 요청이 한 계정(커서)을 따르므로, 고른 계정으로 커서가 옮겨 갑니다.
 - Antigravity는 AIPool이 라우팅하지 않으므로 목록에 없습니다.

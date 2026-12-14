@@ -15,6 +15,7 @@ import { emitKeypressEvents } from 'node:readline';
 import { PROVIDERS, providerOf } from './provider.js';
 import { expiryRoutingSetting } from './config-ops.js';
 import { safeLine } from './safe-text.js';
+import { planEnded } from './plan-standing.js';
 
 /**
  * What Auto means for this config, in the words the list and the replies use.
@@ -44,7 +45,7 @@ function spanText(ms) {
 function standingText(row, now) {
   if (!row) return '';
   if (row.status === 'error' || row.unavailable === 'error') return 'error, cannot serve until it is logged in again';
-  if (['canceled', 'cancelled', 'unpaid', 'incomplete_expired'].includes(row.subscriptionStatus)) return 'subscription ended, its requests are refused';
+  if (planEnded(row)) return 'subscription ended, its requests are refused';
   const parts = [];
   const used = row.quota?.unified7d;
   if (Number.isFinite(used)) parts.push(`${Math.round((1 - used) * 100)}% left`);

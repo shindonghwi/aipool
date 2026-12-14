@@ -356,6 +356,22 @@ test('status -v gives the plan a row under the account, with the start beside th
   assert.equal(row('ko-KR'), '  구독     활성 · 10월 14일 갱신 예상 · 시작 2026년 6월 14일');
 });
 
+// Routing sets such a pick aside, so the header naming it would send the
+// reader to an account nothing goes to. The card keeps the mark, since the
+// pick is followed again once the plan is taken up.
+test('a pick whose plan has ended is not where the header says new sessions go', () => {
+  const s = status({ expiryRouting: { enabled: true, tolerance: 1.5 } });
+  Object.assign(s.accounts[3], { preferred: true, subscriptionStatus: 'canceled' });
+  const out = render(s);
+  assert.doesNotMatch(out, /new sessions to/);
+  assert.match(out, /spending soonest-expiring quota first/);
+  assert.match(rowOf(out, 'c'), /subscription ended · preferred$/);
+  assert.match(out, /c@example\.com: subscription ended — subscribe again at claude\.ai, or take it out: aipool disable · picked for new sessions, which follow Auto until it is back/);
+  // An ended plan that is nobody's pick says nothing about new sessions.
+  s.accounts[3].preferred = false;
+  assert.doesNotMatch(render(s), /follow Auto/);
+});
+
 test('the mark stays on a picked account that is out for now, and a disabled one is not a pick', () => {
   const s = status();
   s.accounts[1].preferred = true; // at its weekly limit

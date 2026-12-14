@@ -3147,6 +3147,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       const deniedUntil = entitlementDenied
         ? accountManager.markEntitlementDenied(account.index)
         : null;
+      // Why it was refused is something only the account's profile says, and
+      // nothing on this path reads it: a plan that has ended looks exactly like
+      // this. Whoever holds the hook can ask. Once per hold, since the account
+      // is out of rotation until the hold above lapses.
+      if (entitlementDenied) hooks.onEntitlementDenied?.(account.index);
       // A set, not a name: the no-account branch needs to tell "every account was
       // refused" (fail fast, nothing to wait for) from "this one was, others are
       // just out of quota" (still worth holding for a reset).

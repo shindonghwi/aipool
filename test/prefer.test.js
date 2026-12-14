@@ -86,6 +86,26 @@ test('a disabled or broken pick is passed over the same way', () => {
   assert.equal(place(broken, 's1'), 'soon');
 });
 
+// An ended plan is the one way a pick is out of reach that nothing else on the
+// account shows: its status is `active` and its quota has room. Upstream
+// refuses its requests, the refusal holds it out for a few minutes, and as the
+// pick it was the whole candidate set again each time that hold lapsed.
+test('a pick whose plan has ended is set aside, and followed again once the plan is taken up', () => {
+  const am = fleet(true);
+  am.applyProfileData(1, { subscriptionStatus: 'canceled' });
+  assert.deepEqual(['s1', 's2'].map(id => place(am, id)), ['soon', 'soon'], 'the routing mode decides, as with nothing picked');
+  assert.equal(am.accounts[1].preferred, true, 'the pick itself is kept');
+  am.applyProfileData(1, { subscriptionStatus: 'active' });
+  assert.equal(place(am, 's3'), 'picked');
+
+  // Only on upstream's word that it is over: a plan that wants attention, or
+  // one whose standing was never read, is still the pick.
+  const pastDue = fleet(true);
+  pastDue.applyProfileData(1, { subscriptionStatus: 'past_due' });
+  assert.equal(place(pastDue, 's1'), 'picked');
+  assert.equal(place(fleet(true), 's1'), 'picked');
+});
+
 test('a pick on one platform says nothing about the other', () => {
   const am = new AccountManager([
     oauth('claude-a'), oauth('claude-b'),
@@ -107,6 +127,16 @@ test('with distribution off the cursor moves to the pick and rests there', () =>
   assert.equal(am.getActiveAccount(null, null, null, 's2').name, 'b');
   // Cleared, it stays where it is: auto does not send traffic anywhere.
   am.accounts[1].preferred = false;
+  assert.equal(am.getActiveAccount(null, null, null, 's1').name, 'b');
+});
+
+test('with distribution off the cursor is not drawn to a pick whose plan has ended', () => {
+  const am = new AccountManager([oauth('a'), oauth('b', { preferred: false })], 0.98);
+  assert.equal(am.getActiveAccount(null, null, null, 's1').name, 'a');
+  am.applyProfileData(1, { subscriptionStatus: 'canceled' });
+  am.accounts[1].preferred = true;
+  assert.equal(am.getActiveAccount(null, null, null, 's1').name, 'a');
+  am.applyProfileData(1, { subscriptionStatus: 'active' });
   assert.equal(am.getActiveAccount(null, null, null, 's1').name, 'b');
 });
 

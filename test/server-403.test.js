@@ -229,6 +229,32 @@ test('an OAuth entitlement denial quarantines the account across requests', asyn
   }
 });
 
+// The refusal does not say why, and an ended plan looks exactly like this. The
+// hook is how whoever owns the profile read gets to ask, once per hold.
+test('an entitlement denial is reported once, naming the account', async () => {
+  const { server: upstream } = entitlementUpstream();
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(twoAccounts(), 0.98);
+  const denied = [];
+  const proxy = createProxyServer(am, {
+    proxy: { apiKey: 'k' },
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+  }, { onEntitlementDenied: index => denied.push(index) });
+  const proxyPort = await listen(proxy);
+
+  try {
+    assert.equal((await post(proxyPort)).status, 200);
+    assert.deepEqual(denied, [0]);
+    // Held out of rotation, it is not tried, so there is nothing more to report.
+    am.currentIndex = 0;
+    assert.equal((await post(proxyPort)).status, 200);
+    assert.deepEqual(denied, [0]);
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
 test('a generic 403 stays request-local even if its message mentions the entitlement code', async () => {
   const seen = [];
   const upstream = http.createServer((req, res) => {

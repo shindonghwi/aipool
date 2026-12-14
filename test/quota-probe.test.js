@@ -412,6 +412,34 @@ test('a usage read refused with 403 still asks the profile, which names a cancel
   assert.equal(askedOther, 0);
 });
 
+// The request path's way to the same answer. The cycle runs on an interval the
+// operator set or when someone looks at status, so a plan that ended in
+// between was unknown to routing until then.
+test('one account\'s standing can be read on its own, outside the cycle', async () => {
+  const am = new AccountManager([oauth('a'), oauth('b')], 0.98);
+  let asked = 0;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const prober = new Prober(am, {
+    intervalMs: 0,
+    probeFn: async () => { throw new Error('the usage read is not part of this'); },
+    profileFn: async () => { asked++; await gate; return { subscriptionStatus: 'canceled', subscriptionCreatedAt: 1 }; },
+    log: () => {},
+  });
+  // A refusal is rarely one request alone: the second ask rides on the first.
+  const first = prober.readStanding(am.accounts[1]);
+  const second = prober.readStanding(am.accounts[1]);
+  release();
+  await Promise.all([first, second]);
+  assert.equal(asked, 1);
+  assert.deepEqual(am.getStatus().accounts.map(a => a.subscriptionStatus), [null, 'canceled']);
+
+  // An account the cycle would not probe is not asked about here either.
+  am.setDisabled(0, true);
+  await prober.readStanding(am.accounts[0]);
+  assert.equal(asked, 1);
+});
+
 // A third-party backend account is typed `oauth` with a static token (the
 // documented DeepSeek/GLM pattern), so a type check alone sends THAT provider's
 // key to api.anthropic.com every cycle — which answers 429, leaving a permanent

@@ -43,6 +43,7 @@ import { autoUpdate, checkForUpdate, currentVersion, resolveVersionLabel, runUpd
 import { renderStatus, renderStatusCompact, formatPercent } from './status-renderer.js';
 import { creditsLeftText, resetCreditsAside } from './codex-credits.js';
 import { PROVIDERS, providerOf } from './provider.js';
+import { planEnded } from './plan-standing.js';
 import { sanitizeText } from './safe-text.js';
 import { ClientUsageTracker, UsageDimensionTracker } from './client-usage.js';
 import { buildClaudeEnvLines, bypassesAllHosts, claudeLaunchArgs, clearSelfProxyEnvLines, encodePinComponent, mergeNoProxy, resolveClientMode } from './claude-env.js';
@@ -793,6 +794,13 @@ async function serverCommand() {
   // as the TUI's `p` key. Assigned after construction because the hook object
   // is already shared with the server created above.
   hooks.probeQuota = () => prober?.probeAll();
+  // Upstream refused an account outright. If its plan is not already known to
+  // be over, ask: an ended plan takes the account out of `aipool prefer`'s
+  // way, and without this it was learned only at the next probe or status.
+  hooks.onEntitlementDenied = (/** @type {number} */ index) => {
+    const account = accountManager.accounts[index];
+    if (account && !planEnded(account)) prober?.readStanding(account).catch(() => {});
+  };
   prober.start();
 
   // Start the opt-in keep-warm scheduler. Interval mode runs relative to server

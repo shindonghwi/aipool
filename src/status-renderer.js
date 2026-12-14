@@ -6,6 +6,7 @@ import { PROVIDERS, providerOf } from './provider.js';
 import { readAgyStatus, agyObserved, agyRemaining } from './agy-status.js';
 import { dayText, planWords, padCells } from './locale.js';
 import { RESET_CREDIT_MAX_AGE_MS, heldResetCredits, creditsLeftText, resetCreditsAside } from './codex-credits.js';
+import { STANDING_ENDED, planEnded } from './plan-standing.js';
 
 const ESC = '\x1b[';
 const RESET = `${ESC}0m`;
@@ -238,8 +239,10 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
   // The one routing choice that changes which account a reader should expect
   // new work on, so it is named here rather than left to -v.
   // The operator's pick (`aipool prefer`) is where new sessions go while it
-  // can serve, ahead of whatever the routing mode would have chosen.
-  const picked = all.filter((/** @type {any} */ a) => a?.preferred && !a.disabled).map((/** @type {any} */ a) => nameText(a.name));
+  // can serve, ahead of whatever the routing mode would have chosen. A pick
+  // whose plan has ended is not named: routing has set it aside, and the
+  // header would be sending the reader to an account nothing goes to.
+  const picked = all.filter((/** @type {any} */ a) => a?.preferred && !a.disabled && !planEnded(a)).map((/** @type {any} */ a) => nameText(a.name));
   if (picked.length) head.push(paint.cyan(`new sessions to ${picked.join(', ')} first`));
   else if (status.expiryRouting?.enabled) head.push(paint.cyan('spending soonest-expiring quota first'));
   if (status.server?.startedAt || status.server?.uptimeSeconds != null) head.push(paint.dim(formatServerSummary(status.server, now)));
@@ -361,7 +364,9 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
     const who = names[i];
     const accessCheck = quotaAccessCheck(account, status);
     const ended = planEnded(account);
-    if (ended) attention.push(`${who}: ${paint.red('subscription ended')} — subscribe again at claude.ai, or take it out: aipool disable`);
+    // An ended plan that is also the pick: say where new sessions go instead,
+    // since the card still carries `preferred` and the header no longer names it.
+    if (ended) attention.push(`${who}: ${paint.red('subscription ended')} — subscribe again at claude.ai, or take it out: aipool disable${account.preferred && !account.disabled ? ' · picked for new sessions, which follow Auto until it is back' : ''}`);
     else if (row.rank === 3 && !accessCheck) attention.push(`${who}: ${paint.red('account error')} — see the proxy log; if it persists, log in again: aipool login`);
     const spend = account.quota?.spend;
     if (spend && spend.enabled) {
@@ -997,20 +1002,6 @@ export function nextMonthlyRenewal(start, now) {
 
 // A plan's next charge this close is worth a second look.
 const RENEWAL_SOON_MS = 3 * 86400_000;
-
-// What upstream's word for a plan means for whoever is reading: `good` is a
-// plan that is running, `bad` one that has ended, and anything else is a plan
-// that still exists and wants attention (a payment that failed, a pause).
-const STANDING_ENDED = new Set(['canceled', 'cancelled', 'unpaid', 'incomplete_expired']);
-
-/**
- * Whether upstream says this account's plan is over. Only on its word: an
- * account whose standing was never read is not judged.
- * @param {Record<string, any>} account
- */
-function planEnded(account) {
-  return typeof account?.subscriptionStatus === 'string' && STANDING_ENDED.has(account.subscriptionStatus);
-}
 
 /**
  * What is known about the account's plan, as the pieces of its line, each with

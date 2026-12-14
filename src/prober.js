@@ -52,6 +52,7 @@ export class Prober {
     this.codexWatchMs = codexWatchMs;
     this.codexWatchTimer = null;
     this._watching = false;
+    this._standingReads = new Set();
   }
 
   start() {
@@ -172,6 +173,31 @@ export class Prober {
     if (account.disabled) return false;
     if (account._deadRefreshToken && account._deadRefreshToken === account.refreshToken) return false;
     return true;
+  }
+
+  /**
+   * Ask upstream for one account's plan standing now, outside the cycle.
+   *
+   * For the request path, when upstream has just refused the account. The
+   * cycle is where the standing is otherwise read, and it runs only on an
+   * interval the operator set or when someone looks at status: a plan that
+   * ended in between was unknown to routing until then, which kept following
+   * a pick whose every request was refused. The profile read spends nothing.
+   * One at a time per account, since a refusal is rarely one request alone.
+   * @param {Record<string, any>} account
+   */
+  async readStanding(account) {
+    if (!this.profileFn || !this._isProbeTarget(account) || !this._probeable(account)) return;
+    if (this._standingReads.has(account)) return;
+    this._standingReads.add(account);
+    try {
+      await this.am.ensureTokenFresh(account.index);
+      this.am.applyProfileData(account.index, await this._withTimeout(this.profileFn(account.credential)));
+    } catch {
+      // Left as it stood: the next refusal asks again.
+    } finally {
+      this._standingReads.delete(account);
+    }
   }
 
   async probeAccount(account) {
