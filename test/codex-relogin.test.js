@@ -178,3 +178,28 @@ test('a request refused for a dead login is served once the owner has signed in 
   assert.deepEqual(seen, [fresh], 'served on the new login, with no restart or reload');
   assert.equal(account.status, 'active');
 });
+
+// The paid period rides in the same file as the login. It is taken with a new
+// login, and on its own when the file's tokens are older than the proxy's.
+test('the paid period in the credentials file reaches the running account', async (t) => {
+  const path = join(await withTmp(t), 'auth.json');
+  const idToken = until => `${b64u({ alg: 'none' })}.${b64u({ 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-1', chatgpt_subscription_active_until: until } })}.sig`;
+  const write = (access, refresh, until) => writeFile(path, JSON.stringify({
+    tokens: { access_token: access, refresh_token: refresh, account_id: 'acct-1', id_token: idToken(until) },
+  }));
+  const JAN = Date.parse('2027-01-14T02:05:07Z');
+  const FEB = Date.parse('2027-02-14T02:05:07Z');
+
+  await write(accessToken('old', Date.now() + 3 * DAY), 'rt-old', '2027-01-14T02:05:07+00:00');
+  const { config, am, account } = await startedOn(path);
+  assert.equal(account.subscriptionActiveUntil, JAN);
+  assert.equal(am.getStatus().accounts[0].subscriptionActiveUntil, JAN);
+
+  // The proxy refreshed since, so the file's tokens are the older ones and are
+  // not taken. The renewed period beside them still is.
+  am.updateAccountTokens(0, { accessToken: 'refreshed-here', refreshToken: 'rt-rotated', expiresAt: Date.now() + 10 * DAY });
+  await write(accessToken('old', Date.now() + 3 * DAY), 'rt-old', '2027-02-14T02:05:07+00:00');
+  await syncAccountsFromDisk({ accounts: config.accounts.map(a => ({ ...a })) }, config, am);
+  assert.equal(account.credential, 'refreshed-here');
+  assert.equal(account.subscriptionActiveUntil, FEB);
+});

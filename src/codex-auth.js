@@ -50,6 +50,19 @@ function decodeJwtClaims(token) {
 }
 
 /**
+ * When the ChatGPT subscription's paid period ends, in ms, as the id_token
+ * states it. This is the day the plan renews, or lapses if it was cancelled;
+ * the token does not say which. An empty object when the claim is absent, so a
+ * spread adds no key.
+ * @param {Record<string, any>} auth  the id_token's `https://api.openai.com/auth` claim
+ */
+function subscriptionEnd(auth) {
+  const until = typeof auth?.chatgpt_subscription_active_until === 'string'
+    ? Date.parse(auth.chatgpt_subscription_active_until) : NaN;
+  return Number.isFinite(until) && until > 0 ? { subscriptionActiveUntil: until } : {};
+}
+
+/**
  * Read a Codex login from disk.
  *
  * Returns the credential fields the account manager needs, plus `email` and
@@ -81,6 +94,7 @@ export async function importCodexCredentials(filePath = DEFAULT_CODEX_CREDENTIAL
     accountId: auth.chatgpt_account_id || tokens.account_id,
     email: claims.email,
     planType: auth.chatgpt_plan_type,
+    ...subscriptionEnd(auth),
   };
 }
 
@@ -116,7 +130,13 @@ export async function refreshCodexToken(refreshToken, endpoint = TOKEN_ENDPOINT)
 
   // Same checks as the Anthropic path: a 200 without an access token is an
   // error, not a `Bearer undefined` waiting to happen.
-  return tokenPairFromResponse(await res.json(), { previousRefreshToken: refreshToken });
+  const data = await res.json();
+  return {
+    ...tokenPairFromResponse(data, { previousRefreshToken: refreshToken }),
+    // A refresh that returns a new id_token carries the period as it stands
+    // now, which is how the date moves on after a renewal.
+    ...subscriptionEnd((decodeJwtClaims(data?.id_token) || {})['https://api.openai.com/auth']),
+  };
 }
 
 // ── Browser login ───────────────────────────────────────────────────────────
@@ -178,6 +198,7 @@ export function credentialsFromTokenResponse(data) {
     accountId: auth.chatgpt_account_id,
     email: claims.email,
     planType: auth.chatgpt_plan_type,
+    ...subscriptionEnd(auth),
   };
 }
 

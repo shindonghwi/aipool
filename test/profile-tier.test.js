@@ -29,3 +29,19 @@ test('profile normalization retains the fields needed for quota weighting', () =
     hasClaudePro: false,
   });
 });
+
+// The profile states when the subscription began and nothing about when it
+// renews. Kept as a time, and left out entirely when the profile has none, so
+// an account without a plan carries no empty key.
+test('profile normalization keeps the subscription start as a time', () => {
+  const profile = oauth.normalizeProfile({
+    account: { uuid: 'a' },
+    organization: { uuid: 'o', subscription_created_at: '2026-09-14T12:15:11.893048Z' },
+  });
+  assert.equal(profile.subscriptionCreatedAt, Date.parse('2026-09-14T12:15:11.893Z'));
+
+  for (const value of [undefined, null, '', 'yesterday', 1757851200]) {
+    const none = oauth.normalizeProfile({ account: {}, organization: { subscription_created_at: value } });
+    assert.equal('subscriptionCreatedAt' in none, false, JSON.stringify(value));
+  }
+});

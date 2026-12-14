@@ -282,7 +282,8 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
     const dot = tint(row.rank === 1 || off ? '○' : '●');
     const shown = nameText(account.name).padEnd(nameWidth);
     const name = off ? paint.gray(shown) : paint.bold(shown);
-    lines.push(`${dot} ${name}  ${tint(row.state)}`);
+    const plan = subscriptionText(account, now);
+    lines.push(`${dot} ${name}  ${tint(row.state)}${plan ? `  ${paint.dim(plan)}` : ''}`);
     const check = (status.probe?.accounts || []).find((/** @type {any} */ r) => r?.name === account.name);
     const checkedAt = check?.status === 'ok' ? parseTs(check.lastProbedAt) : null;
     if (checkedAt) lines.push(`    ${paint.dim('Updated'.padEnd(7))} ${paint.dim(formatAgo(checkedAt, now))}`);
@@ -945,7 +946,45 @@ function renderAccountHeader(account, currentAccount, paint, now, followSessions
     ? ` ${paint.dim(`${sessions} sess${formatSessionBuckets(account.sessionsByBucket)}`)}`
     : '';
   const provider = showProvider ? `${PROVIDERS[providerOf(account)].label}, ` : '';
-  return `${marker} ${shown} ${paint.dim(`(${provider}${safeLine(account.type, 16)}, prio ${account.priority || 0}${account.preferred ? ', preferred' : ''})`)} ${status}${org}${sess}`;
+  const plan = subscriptionText(account, now);
+  return `${marker} ${shown} ${paint.dim(`(${provider}${safeLine(account.type, 16)}, prio ${account.priority || 0}${account.preferred ? ', preferred' : ''}${plan ? `, ${plan}` : ''})`)} ${status}${org}${sess}`;
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/**
+ * A day as `Sep 14`, in local time, with the year once it is far enough from
+ * now that the month alone could name the wrong one.
+ * @param {number} ts
+ * @param {number} now
+ */
+function dayText(ts, now) {
+  const d = new Date(ts);
+  const day = `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+  return Math.abs(ts - now) > 180 * 86400_000 ? `${day}, ${d.getFullYear()}` : day;
+}
+
+/**
+ * What upstream states about the account's plan as a date, or '' when it
+ * states none.
+ *
+ * The two platforms answer different questions. ChatGPT's login names the day
+ * the paid period ends: the renewal day, or the last day if the plan was
+ * cancelled, which the token does not tell apart. Claude's profile names no
+ * such day, only when the subscription began, and that is shown as what it is
+ * rather than turned into a guess at the next charge.
+ *
+ * A paid period that has already ended is left out: the plan renewed or lapsed
+ * since the login that stated it, and either way the date describes nothing now.
+ * @param {Record<string, any>} account
+ * @param {number} now
+ */
+function subscriptionText(account, now) {
+  const until = Number(account.subscriptionActiveUntil);
+  if (Number.isFinite(until) && until > now) return `paid until ${dayText(until, now)}`;
+  const since = Number(account.subscriptionCreatedAt);
+  if (account.subscriptionCreatedAt != null && Number.isFinite(since) && since > 0) return `subscribed ${dayText(since, now)}`;
+  return '';
 }
 
 // "2 active / 3 known · distributing" — the running-sessions readout. While a

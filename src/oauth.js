@@ -267,7 +267,11 @@ export function isTokenExpired(expiresAt) {
   return Date.now() >= at;
 }
 
-/** Normalize the OAuth profile fields AIPool persists and exposes. */
+/**
+ * Normalize the OAuth profile fields AIPool persists and exposes.
+ * @param {Record<string, any>} data
+ * @returns {Record<string, any>}
+ */
 export function normalizeProfile(data) {
   return {
     accountUuid: data.account?.uuid,
@@ -280,7 +284,17 @@ export function normalizeProfile(data) {
     seatTier: data.organization?.seat_tier,
     hasClaudeMax: data.account?.has_claude_max,
     hasClaudePro: data.account?.has_claude_pro,
+    // When the subscription began, in ms. The profile states no renewal date,
+    // so this is the one date about the plan there is. Left out when absent
+    // rather than carried as an empty key.
+    ...subscriptionStart(data.organization?.subscription_created_at),
   };
+}
+
+/** @param {unknown} value */
+function subscriptionStart(value) {
+  const at = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(at) && at > 0 ? { subscriptionCreatedAt: at } : {};
 }
 
 /**

@@ -299,6 +299,49 @@ test('prober learns missing quota tier metadata with the first quota refresh', a
   assert.equal(am.getQuotaSummary().accounts[0].tier.weight, 1);
 });
 
+// An account added before status showed the subscription start already has its
+// tier, so the tier check alone never asked the profile again and the date was
+// never learned.
+test('prober asks the profile once for a subscription start it does not have', async () => {
+  const START = Date.parse('2026-09-14T12:15:11Z');
+  const am = new AccountManager([{ ...oauth('a'), rateLimitTier: 'default_claude_max_20x', hasClaudeMax: true }], 0.98);
+  let asked = 0;
+  const prober = new Prober(am, {
+    intervalMs: 0,
+    probeFn: async () => ({ sevenDay: { utilization: 0.2, resetAt: 2000 } }),
+    profileFn: async () => { asked++; return { rateLimitTier: 'default_claude_max_20x', subscriptionCreatedAt: START }; },
+    log: () => {},
+  });
+
+  await prober.probeAll();
+  assert.equal(asked, 1);
+  assert.equal(am.accounts[0].subscriptionCreatedAt, START);
+  assert.equal(am.getStatus().accounts[0].subscriptionCreatedAt, START);
+
+  await prober.probeAll();
+  assert.equal(asked, 1, 'known now, so not asked again');
+
+  // It survives a restart with the rest of what the profile said.
+  const restarted = new AccountManager([{ ...oauth('a'), rateLimitTier: 'default_claude_max_20x', hasClaudeMax: true }], 0.98);
+  restarted.restoreQuotaState(am.exportQuotaState());
+  assert.equal(restarted.accounts[0].subscriptionCreatedAt, START);
+});
+
+test('a profile that states no subscription start is asked once per run, not on every refresh', async () => {
+  const am = new AccountManager([{ ...oauth('a'), rateLimitTier: 'default_raven' }], 0.98);
+  let asked = 0;
+  const prober = new Prober(am, {
+    intervalMs: 0,
+    probeFn: async () => ({ sevenDay: { utilization: 0.2, resetAt: 2000 } }),
+    profileFn: async () => { asked++; return { rateLimitTier: 'default_raven' }; },
+    log: () => {},
+  });
+  await prober.probeAll();
+  await prober.probeAll();
+  assert.equal(asked, 1);
+  assert.equal(am.accounts[0].subscriptionCreatedAt, null);
+});
+
 // A third-party backend account is typed `oauth` with a static token (the
 // documented DeepSeek/GLM pattern), so a type check alone sends THAT provider's
 // key to api.anthropic.com every cycle — which answers 429, leaving a permanent

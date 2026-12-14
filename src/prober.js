@@ -205,9 +205,15 @@ export class Prober {
       this.am.applyUsageData(account.index, usage);
       const missingTier = !account.rateLimitTier && !account.seatTier
         && account.hasClaudeMax == null && account.hasClaudePro == null;
-      if (missingTier && this.profileFn) {
+      // The subscription's start is in the same profile, and an account added
+      // before status showed it has none on record. Asked once per run: a
+      // profile that states no such date would otherwise be fetched on every
+      // refresh for an answer that is not coming.
+      const missingStart = account.subscriptionCreatedAt == null && !account.profileAsked;
+      if ((missingTier || missingStart) && this.profileFn) {
         const profile = await this._withTimeout(this.profileFn(account.credential));
         this.am.applyProfileData(account.index, profile);
+        if (profile && !profile.error) account.profileAsked = true;
       }
       const finishedAt = Date.now();
       this._recordAccount(account, {

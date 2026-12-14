@@ -10,7 +10,7 @@ import { accountSwitchThreshold, accountUseCredits, accountUseCreditsUntil } fro
  * that pair or a newer one. Returns whether it took them.
  * @param {import('./account-manager.js').AccountManager} accountManager
  * @param {Record<string, any>} mgr
- * @param {{ accessToken?: string, refreshToken?: string, expiresAt?: number, accountId?: string }} cred
+ * @param {{ accessToken?: string, refreshToken?: string, expiresAt?: number, accountId?: string, subscriptionActiveUntil?: number }} cred
  */
 function adoptTokens(accountManager, mgr, cred) {
   const changed = mgr.credential !== cred.accessToken ||
@@ -24,6 +24,8 @@ function adoptTokens(accountManager, mgr, cred) {
   // A Codex token is scoped to one ChatGPT account and the request names that
   // account in a header, so a different login in the file needs its id too.
   if (cred.accountId) mgr.accountId = cred.accountId;
+  // And the paid period that login states, which a new login may have moved.
+  if (cred.subscriptionActiveUntil) mgr.subscriptionActiveUntil = cred.subscriptionActiveUntil;
   return true;
 }
 
@@ -182,7 +184,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     // account (e.g. after disk-side org disambiguation or a `priority` change).
     if (diskAcct.orgUuid && !mgr.orgUuid) mgr.orgUuid = diskAcct.orgUuid;
     if (diskAcct.orgName && !mgr.orgName) mgr.orgName = diskAcct.orgName;
-    for (const field of /** @type {const} */ (['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro'])) {
+    for (const field of /** @type {const} */ (['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro', 'subscriptionCreatedAt'])) {
       if (diskAcct[field] != null) mgr[field] = diskAcct[field];
     }
     if (diskAcct.name && mgr.name !== diskAcct.name) mgr.name = diskAcct.name;
@@ -254,7 +256,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     if (mgr.disabled !== wantDisabled) accountManager.setDisabled(mgr.index, wantDisabled);
 
     // Existing account — resolve fresh credentials from disk
-    /** @type {{ accessToken?: string, refreshToken?: string, expiresAt?: number, accountId?: string, apiKey?: string }|null} */
+    /** @type {{ accessToken?: string, refreshToken?: string, expiresAt?: number, accountId?: string, subscriptionActiveUntil?: number, apiKey?: string }|null} */
     let freshCred = null;
     // The same file, read the same way, as a restart would read it.
     const from = diskAcct.type === 'oauth' ? credentialsFileFor(diskAcct) : null;
@@ -265,12 +267,22 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
         console.error(`[AIPool] Re-import failed for "${safeLine(diskAcct.name, 64)}": ${err.message}`);
       }
     } else if (diskAcct.type === 'oauth' && diskAcct.accessToken) {
-      freshCred = { accessToken: diskAcct.accessToken, refreshToken: diskAcct.refreshToken, expiresAt: diskAcct.expiresAt };
+      freshCred = {
+        accessToken: diskAcct.accessToken, refreshToken: diskAcct.refreshToken, expiresAt: diskAcct.expiresAt,
+        subscriptionActiveUntil: diskAcct.subscriptionActiveUntil,
+      };
     } else if (diskAcct.type === 'apikey' && diskAcct.apiKey) {
       freshCred = { apiKey: diskAcct.apiKey };
     }
 
     if (!freshCred) continue;
+
+    // The paid period a login states only moves forward, so a later one is
+    // taken even when the tokens beside it are not: the file can hold an older
+    // token than the proxy has since refreshed, next to a newer period.
+    if (Number(freshCred.subscriptionActiveUntil) > (mgr.subscriptionActiveUntil || 0)) {
+      mgr.subscriptionActiveUntil = Number(freshCred.subscriptionActiveUntil);
+    }
 
     if (freshCred.accessToken) {
       if (adoptTokens(accountManager, mgr, freshCred)) {

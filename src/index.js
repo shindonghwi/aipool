@@ -406,6 +406,8 @@ async function serverCommand() {
         diskConfig.accounts[cfgIdx].accessToken = newTokens.accessToken;
         diskConfig.accounts[cfgIdx].refreshToken = newTokens.refreshToken;
         diskConfig.accounts[cfgIdx].expiresAt = newTokens.expiresAt;
+        // A refresh can state the ChatGPT paid period anew (after a renewal).
+        if (newTokens.subscriptionActiveUntil) diskConfig.accounts[cfgIdx].subscriptionActiveUntil = newTokens.subscriptionActiveUntil;
       }
     }).catch(err => console.error(`[AIPool] Failed to save refreshed token: ${err.message}`));
   });
@@ -936,6 +938,7 @@ async function loginCodexCommand() {
       accessToken: creds.accessToken,
       refreshToken: creds.refreshToken,
       expiresAt: creds.expiresAt,
+      ...(creds.subscriptionActiveUntil && { subscriptionActiveUntil: creds.subscriptionActiveUntil }),
     };
 
     // Identity for a Codex account is its ChatGPT account id; fall back to the
@@ -2779,6 +2782,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown') {
       seatTier: profile?.seatTier || null,
       hasClaudeMax: profile?.hasClaudeMax ?? null,
       hasClaudePro: profile?.hasClaudePro ?? null,
+      ...(profile?.subscriptionCreatedAt && { subscriptionCreatedAt: profile.subscriptionCreatedAt }),
       accessToken: creds.accessToken,
       refreshToken: creds.refreshToken,
       expiresAt: creds.expiresAt,

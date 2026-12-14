@@ -270,6 +270,11 @@ function makeAccount(acct, index) {
     seatTier: acct.seatTier || null,
     hasClaudeMax: acct.hasClaudeMax ?? null,
     hasClaudePro: acct.hasClaudePro ?? null,
+    // The two dates upstream states about the plan itself, in ms: when a
+    // Claude subscription began (its profile), and when a ChatGPT one's paid
+    // period ends (its id_token). Shown by status; nothing routes on them.
+    subscriptionCreatedAt: Number.isFinite(acct.subscriptionCreatedAt) ? acct.subscriptionCreatedAt : null,
+    subscriptionActiveUntil: Number.isFinite(acct.subscriptionActiveUntil) ? acct.subscriptionActiveUntil : null,
     priority: acct.priority || 0,
     // The operator's pick for where new sessions go first (`aipool prefer`).
     // It stands in for the expiry band while the account can serve, and is not
@@ -4081,7 +4086,7 @@ export class AccountManager {
   applyProfileData(accountIndex, profile) {
     const account = this.accounts[accountIndex];
     if (!account || !profile || profile.error) return;
-    for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
+    for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro', 'subscriptionCreatedAt']) {
       if (profile[field] != null) account[field] = profile[field];
     }
   }
@@ -4212,6 +4217,7 @@ export class AccountManager {
         account.credential = newTokens.accessToken;
         account.refreshToken = newTokens.refreshToken;
         account.expiresAt = newTokens.expiresAt;
+        if (newTokens.subscriptionActiveUntil) account.subscriptionActiveUntil = newTokens.subscriptionActiveUntil;
         account._lastRefreshAt = Date.now();
         account._deadRefreshToken = null; // this token works; clear any stale guard
         console.log(`[AIPool] Token refreshed for account "${safeLine(account.name, 64)}"`);
@@ -4378,6 +4384,7 @@ export class AccountManager {
         seatTier: a.seatTier,
         hasClaudeMax: a.hasClaudeMax,
         hasClaudePro: a.hasClaudePro,
+        subscriptionCreatedAt: a.subscriptionCreatedAt,
       };
       const adaptive = {
         burnRate: this.burnRateLearner.export(a.index),
@@ -4404,7 +4411,7 @@ export class AccountManager {
       for (const f of PERSISTED_QUOTA_FIELDS) {
         if (match.quota[f] != null) account.quota[f] = match.quota[f];
       }
-      for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
+      for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro', 'subscriptionCreatedAt']) {
         if (match.profile?.[field] != null) account[field] = match.profile[field];
       }
       this.burnRateLearner.restore(account.index, match.adaptive?.burnRate);
@@ -4470,6 +4477,8 @@ export class AccountManager {
         orgName: a.orgName || null,
         priority: a.priority || 0,
         preferred: a.preferred === true,
+        subscriptionCreatedAt: a.subscriptionCreatedAt ?? null,
+        subscriptionActiveUntil: a.subscriptionActiveUntil ?? null,
         // The attached TUI spreads these fields onto its own account objects
         // and sorts its rows by this one, so without it `aipool attach`
         // draws array order beside a server TUI drawing the arrangement.

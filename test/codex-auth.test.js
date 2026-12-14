@@ -65,6 +65,29 @@ test('an access token that is not a JWT reports no expiry', async () => {
   assert.equal('expiresAt' in creds, false);
 });
 
+// The id_token states when the paid period ends. It is the one place a renewal
+// day is on record: the usage endpoint carries the plan's name and no date.
+test('the end of the paid period is read from the id_token', async () => {
+  const home = await writeAuth({
+    tokens: {
+      access_token: 'at', refresh_token: 'rt',
+      id_token: jwt({ 'https://api.openai.com/auth': { chatgpt_account_id: 'a', chatgpt_subscription_active_until: '2027-01-14T02:05:07+00:00' } }),
+    },
+  });
+  const creds = await importCodexCredentials('~/.codex/auth.json', { home });
+  assert.equal(creds.subscriptionActiveUntil, Date.parse('2027-01-14T02:05:07Z'));
+});
+
+test('a login that states no paid period, or an unreadable one, adds no key', async () => {
+  for (const until of [undefined, null, '', 'soon', 1797_000_000]) {
+    const home = await writeAuth({
+      tokens: { access_token: 'at', refresh_token: 'rt', id_token: jwt({ 'https://api.openai.com/auth': { chatgpt_subscription_active_until: until } }) },
+    });
+    const creds = await importCodexCredentials('~/.codex/auth.json', { home });
+    assert.equal('subscriptionActiveUntil' in creds, false, JSON.stringify(until));
+  }
+});
+
 test('a file with no tokens yields no access token, so the account is skipped', async () => {
   const home = await writeAuth({});
   const creds = await importCodexCredentials('~/.codex/auth.json', { home });
@@ -110,6 +133,14 @@ test('a token response becomes the same credential shape as an import', () => {
   assert.equal(creds.email, 'user@example.com');
   assert.equal(creds.planType, 'pro');
   assert.ok(creds.expiresAt > Date.now());
+});
+
+test('a login\'s token response carries the paid period too', () => {
+  const creds = credentialsFromTokenResponse({
+    access_token: 'at', refresh_token: 'rt', expires_in: 3600,
+    id_token: jwt({ 'https://api.openai.com/auth': { chatgpt_account_id: 'a', chatgpt_subscription_active_until: '2027-01-14T02:05:07+00:00' } }),
+  });
+  assert.equal(creds.subscriptionActiveUntil, Date.parse('2027-01-14T02:05:07Z'));
 });
 
 test('a token response with no id_token still yields usable credentials', () => {

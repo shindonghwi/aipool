@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { renderStatusCompact } from '../src/status-renderer.js';
+import { renderStatusCompact, renderStatus } from '../src/status-renderer.js';
 
 // The default `aipool status`, for the person using the fleet: can I keep
 // working, what is each account doing, how much is LEFT, anything to act on.
@@ -188,6 +188,42 @@ test('a picked account is named in the header in place of the routing mode', () 
   assert.doesNotMatch(out, /soonest-expiring/);
   assert.match(rowOf(out, 'c'), /ready · preferred$/);
   assert.doesNotMatch(rowOf(out, 'b'), /preferred/);
+});
+
+// The plan's own date sits beside the account's state. ChatGPT's login states
+// when the paid period ends; Claude's profile states only when the
+// subscription began, and that is shown as what it is, not as a renewal guess.
+const DAY_MS = 24 * H;
+const NOON = Date.parse('2026-09-30T12:00:00Z');
+
+test('a Codex account shows when its paid period ends, a Claude one when it subscribed', () => {
+  const s = status();
+  s.accounts[2].subscriptionCreatedAt = NOON - 16 * DAY_MS;                       // Sep 14
+  s.accounts[3] = { ...s.accounts[3], provider: 'codex', subscriptionActiveUntil: NOON + 14 * DAY_MS }; // Oct 14
+  const out = render(s);
+  assert.match(rowOf(out, 'b'), /in use · 2 active {2}subscribed Sep 14$/);
+  assert.match(rowOf(out, 'c'), /ready {2}paid until Oct 14$/);
+  // No date on record: the line ends where it always did.
+  assert.match(rowOf(out, 'a'), /limit reached · back in 2d4h$/);
+});
+
+test('a date far from now carries its year, and a paid period already over is not shown', () => {
+  const s = status();
+  s.accounts[2].subscriptionCreatedAt = Date.parse('2025-03-02T12:00:00Z');
+  s.accounts[3].subscriptionActiveUntil = NOON - DAY_MS; // the login that stated it is older than the period
+  const out = render(s);
+  assert.match(rowOf(out, 'b'), /subscribed Mar 2, 2025$/);
+  assert.match(rowOf(out, 'c'), /ready$/);
+  // Stale period, but the start is still a fact about the plan.
+  s.accounts[3].subscriptionCreatedAt = NOON - 40 * DAY_MS;
+  assert.match(rowOf(render(s), 'c'), /ready {2}subscribed Aug 21$/);
+});
+
+test('status -v names the same date in the account header', () => {
+  const s = status();
+  s.accounts[2].subscriptionCreatedAt = NOON - 16 * DAY_MS;
+  const header = renderStatus(s, { color: false, now: NOW }).split('\n').find(l => l.includes('b@example.com (oauth'));
+  assert.match(header, /\(oauth, prio 0, subscribed Sep 14\)/);
 });
 
 test('the mark stays on a picked account that is out for now, and a disabled one is not a pick', () => {
