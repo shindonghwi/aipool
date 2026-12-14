@@ -4,12 +4,13 @@ import { safeLine } from './safe-text.js';
 import { ROUTE_COLORS } from './config-ops.js';
 import { PROVIDERS, providerOf } from './provider.js';
 import { readAgyStatus, agyObserved, agyRemaining } from './agy-status.js';
+import { dayText, planWords, padCells } from './locale.js';
 import { RESET_CREDIT_MAX_AGE_MS, heldResetCredits, creditsLeftText, resetCreditsAside } from './codex-credits.js';
 
 const ESC = '\x1b[';
 const RESET = `${ESC}0m`;
 
-export function renderStatus(status, { color = process.stdout.isTTY, now = Date.now() } = {}) {
+export function renderStatus(status, { color = process.stdout.isTTY, now = Date.now(), locale = undefined } = {}) {
   const paint = colors(color);
   const lines = [];
   const probe = status.probe || { enabled: false, intervalSeconds: 0, accounts: [] };
@@ -76,6 +77,8 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
     const accessCheck = quotaAccessCheck(account, status);
     const header = renderAccountHeader(account, currentOf(account), paint, now, followSessions, mixed);
     lines.push(header + (accessCheck ? ` / ${paint.yellow(ACCESS_CHECK_TEXT)}` : ''));
+    const plan = planParts(account, now, locale, { detail: true });
+    if (plan.length) lines.push(`  ${paint.dim(padCells(planWords(locale).label, 8))} ${paintPlan(plan, paint)}`);
     if (accessCheck) lines.push(`  ${paint.dim('Quota'.padEnd(8))} ${paint.yellow('usage refresh failed · figures below are last known')}`);
     for (const quotaLine of quotaLines(account, now, paint)) {
       lines.push(`  ${quotaLine}`);
@@ -190,11 +193,12 @@ const WINDOW_REASONS = new Set(['quota', 'upstream-rejected', 'capped']);
  * there anything to do (Needs attention). Rotation settings and the learners'
  * internals are renderStatus's (`status -v`).
  * @param {Record<string, any>} status  the /aipool/status payload
- * @param {{ color?: boolean, now?: number, agy?: ReturnType<typeof readAgyStatus> }} [opts]
+ * @param {{ color?: boolean, now?: number, agy?: ReturnType<typeof readAgyStatus>, locale?: string }} [opts]
  *   `agy` is the Antigravity reading to show; left out, it is read from the
- *   cache its CLI writes, and null shows none.
+ *   cache its CLI writes, and null shows none. `locale` is the language dates
+ *   are written in; left out, it is the reader's own (see locale.js).
  */
-export function renderStatusCompact(status, { color = process.stdout.isTTY, now = Date.now(), agy = readAgyStatus() } = {}) {
+export function renderStatusCompact(status, { color = process.stdout.isTTY, now = Date.now(), agy = readAgyStatus(), locale = undefined } = {}) {
   const paint = colors(color);
   const lines = [];
   const sep = paint.dim(' · ');
@@ -282,8 +286,15 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
     const dot = tint(row.rank === 1 || off ? '○' : '●');
     const shown = nameText(account.name).padEnd(nameWidth);
     const name = off ? paint.gray(shown) : paint.bold(shown);
-    const plan = subscriptionText(account, now);
-    lines.push(`${dot} ${name}  ${tint(row.state)}${plan ? `  ${paint.dim(plan)}` : ''}`);
+    lines.push(`${dot} ${name}  ${tint(row.state)}`);
+    // The plan's date on a line of its own, labelled like the rows under it.
+    // Dim text trailing the state was there and could not be found.
+    const plan = planParts(account, now, locale);
+    if (plan.length) lines.push(`    ${paint.dim(padCells(planWords(locale).label, 7))} ${paintPlan(plan, paint, off)}`);
+    // A plan that has ended has nothing more to show: the bars under it would
+    // be the last figures of a plan that no longer exists, with room in them,
+    // under an account that cannot be used.
+    if (planEnded(account)) { lines.push(''); return; }
     const check = (status.probe?.accounts || []).find((/** @type {any} */ r) => r?.name === account.name);
     const checkedAt = check?.status === 'ok' ? parseTs(check.lastProbedAt) : null;
     if (checkedAt) lines.push(`    ${paint.dim('Updated'.padEnd(7))} ${paint.dim(formatAgo(checkedAt, now))}`);
@@ -349,7 +360,9 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
     const { account } = row;
     const who = names[i];
     const accessCheck = quotaAccessCheck(account, status);
-    if (row.rank === 3 && !accessCheck) attention.push(`${who}: ${paint.red('account error')} — see the proxy log; if it persists, log in again: aipool login`);
+    const ended = planEnded(account);
+    if (ended) attention.push(`${who}: ${paint.red('subscription ended')} — subscribe again at claude.ai, or take it out: aipool disable`);
+    else if (row.rank === 3 && !accessCheck) attention.push(`${who}: ${paint.red('account error')} — see the proxy log; if it persists, log in again: aipool login`);
     const spend = account.quota?.spend;
     if (spend && spend.enabled) {
       attention.push((spend.usedMinor || 0) > 0
@@ -357,7 +370,10 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
         : `${who}: ${paint.yellow(`⚠ can bill real money past its plan (${formatMoney(spend)} used)`)}`);
     }
     const probeRow = (status.probe?.accounts || []).find((/** @type {any} */ r) => r?.name === account.name);
-    if (accessCheck) {
+    if (ended) {
+      // Said once, above. A usage read that fails on an ended plan is that
+      // same fact again, not a second thing to look into.
+    } else if (accessCheck) {
       attention.push(`${who}: ${paint.yellow(ACCESS_CHECK_TEXT)} — check Claude subscription and organization OAuth settings; usage refresh failed (HTTP 403)`);
     } else if (probeRow && !['ok', 'running', 'never', 'not-applicable'].includes(probeRow.status)) {
       attention.push(`${who}: ${paint.yellow('quota figures are not refreshing')}${probeRow.error ? paint.dim(` (${safeLine(probeRow.error, 60)})`) : ''}`);
@@ -559,6 +575,13 @@ function compactRow(account, status, now) {
 
   if (account.disabled) {
     Object.assign(row, { rank: 4, state: 'disabled', tint: /** @type {Tint} */ (p => p.gray) });
+  } else if (planEnded(account)) {
+    // Upstream says the plan is over, and it refuses the account's requests.
+    // Nothing else on the account says so: its status is `active`, its last
+    // quota figures have headroom, and it read `ready` beside a plan line that
+    // said canceled. Ahead of the access check below, which is the same fact
+    // seen less clearly, and only when the usage read happened to answer 403.
+    Object.assign(row, { rank: 3, state: 'subscription ended', tint: /** @type {Tint} */ (p => p.red) });
   } else if (quotaAccessCheck(account, status)) {
     // A live session is evidence of activity even if quota access was denied.
     // An idle account with that denial cannot be confidently labelled ready.
@@ -946,45 +969,125 @@ function renderAccountHeader(account, currentAccount, paint, now, followSessions
     ? ` ${paint.dim(`${sessions} sess${formatSessionBuckets(account.sessionsByBucket)}`)}`
     : '';
   const provider = showProvider ? `${PROVIDERS[providerOf(account)].label}, ` : '';
-  const plan = subscriptionText(account, now);
-  return `${marker} ${shown} ${paint.dim(`(${provider}${safeLine(account.type, 16)}, prio ${account.priority || 0}${account.preferred ? ', preferred' : ''}${plan ? `, ${plan}` : ''})`)} ${status}${org}${sess}`;
+  return `${marker} ${shown} ${paint.dim(`(${provider}${safeLine(account.type, 16)}, prio ${account.priority || 0}${account.preferred ? ', preferred' : ''})`)} ${status}${org}${sess}`;
 }
 
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
 /**
- * A day as `Sep 14`, in local time, with the year once it is far enough from
- * now that the month alone could name the wrong one.
- * @param {number} ts
+ * When a plan that began at `start` is next charged, if it is charged monthly
+ * on the day it began: the first monthly anniversary after `now`. A day the
+ * month does not have (the 31st in a 30-day month) falls on its last day.
+ * Worked in UTC, where `start` was stated.
+ * @param {number} start
  * @param {number} now
+ * @returns {number}
  */
-function dayText(ts, now) {
-  const d = new Date(ts);
-  const day = `${MONTHS[d.getMonth()]} ${d.getDate()}`;
-  return Math.abs(ts - now) > 180 * 86400_000 ? `${day}, ${d.getFullYear()}` : day;
+export function nextMonthlyRenewal(start, now) {
+  const s = new Date(start);
+  const at = (/** @type {number} */ months) => {
+    const month = s.getUTCMonth() + months;
+    const lastDay = new Date(Date.UTC(s.getUTCFullYear(), month + 1, 0)).getUTCDate();
+    return Date.UTC(s.getUTCFullYear(), month, Math.min(s.getUTCDate(), lastDay),
+      s.getUTCHours(), s.getUTCMinutes(), s.getUTCSeconds());
+  };
+  const n = new Date(now);
+  let months = Math.max(1, (n.getUTCFullYear() - s.getUTCFullYear()) * 12 + (n.getUTCMonth() - s.getUTCMonth()));
+  while (at(months) <= now) months++;
+  return at(months);
+}
+
+// A plan's next charge this close is worth a second look.
+const RENEWAL_SOON_MS = 3 * 86400_000;
+
+// What upstream's word for a plan means for whoever is reading: `good` is a
+// plan that is running, `bad` one that has ended, and anything else is a plan
+// that still exists and wants attention (a payment that failed, a pause).
+const STANDING_ENDED = new Set(['canceled', 'cancelled', 'unpaid', 'incomplete_expired']);
+
+/**
+ * Whether upstream says this account's plan is over. Only on its word: an
+ * account whose standing was never read is not judged.
+ * @param {Record<string, any>} account
+ */
+function planEnded(account) {
+  return typeof account?.subscriptionStatus === 'string' && STANDING_ENDED.has(account.subscriptionStatus);
 }
 
 /**
- * What upstream states about the account's plan as a date, or '' when it
- * states none.
+ * What is known about the account's plan, as the pieces of its line, each with
+ * the kind of thing it is. Empty when nothing is known.
  *
- * The two platforms answer different questions. ChatGPT's login names the day
- * the paid period ends: the renewal day, or the last day if the plan was
- * cancelled, which the token does not tell apart. Claude's profile names no
- * such day, only when the subscription began, and that is shown as what it is
- * rather than turned into a guess at the next charge.
+ * In pieces because they do not weigh the same, and one flat colour hid that:
+ * `active` beside `canceled` looked alike, and the day to act on was no easier
+ * to find than the day the plan began. A piece is `good`, `bad` or `warn` (the
+ * plan's standing), `date` (a day ahead), `soon` (that day within three days)
+ * or `quiet` (background: the start).
  *
- * A paid period that has already ended is left out: the plan renewed or lapsed
- * since the login that stated it, and either way the date describes nothing now.
+ * The two platforms answer differently. ChatGPT's login names the day the paid
+ * period ends: the renewal day, or the last day if the plan was cancelled,
+ * which the token does not tell apart. A period already over is left out: the
+ * plan renewed or lapsed since the login that stated it.
+ *
+ * Claude states less. Its profile gives when the subscription began and
+ * whether it is active, and nothing about when it is charged next or how often:
+ * the endpoints that hold the billing period refuse an OAuth token outright
+ * (`oauth_token_not_accepted`), and Claude Code itself has no call that reads
+ * it. So for a plan upstream calls active, the next charge is worked out from
+ * the start as if it were charged monthly on the day it began, and labelled an
+ * estimate, because the interval is our assumption: an annual plan renews on
+ * that day of one month only. The start itself is left to the detailed view:
+ * on its own, months back, it read as a renewal date gone wrong, and beside
+ * the estimate it made a line of three things where one was being looked for.
+ *
+ * A plan that is anything but active gets no renewal, only its standing. One
+ * whose standing is not known gets nothing: the estimate is offered for a plan
+ * known to be running, not for one that may have ended.
+ *
+ * Written in the reader's language where there are words for it (see
+ * planWords), with the days in their language and time zone either way.
  * @param {Record<string, any>} account
  * @param {number} now
+ * @param {string} [locale]  the reader's own when left out
+ * @param {{ detail?: boolean }} [opts]  `detail` adds the day the plan began
+ * @returns {Array<{ text: string, tone: 'good'|'bad'|'warn'|'date'|'soon'|'quiet' }>}
  */
-function subscriptionText(account, now) {
+function planParts(account, now, locale, { detail = false } = {}) {
+  const ahead = (/** @type {number} */ at) => (at - now <= RENEWAL_SOON_MS ? 'soon' : 'date');
   const until = Number(account.subscriptionActiveUntil);
-  if (Number.isFinite(until) && until > now) return `paid until ${dayText(until, now)}`;
+  if (Number.isFinite(until) && until > now) {
+    return [{ text: planWords(locale).paidUntil(dayText(until, now, locale)), tone: ahead(until) }];
+  }
+  const standing = typeof account.subscriptionStatus === 'string' ? safeLine(account.subscriptionStatus, 32) : '';
+  if (!standing) return [];
+  const words = planWords(locale);
   const since = Number(account.subscriptionCreatedAt);
-  if (account.subscriptionCreatedAt != null && Number.isFinite(since) && since > 0) return `subscribed ${dayText(since, now)}`;
-  return '';
+  const began = account.subscriptionCreatedAt != null && Number.isFinite(since) && since > 0;
+  /** @type {ReturnType<typeof planParts>} */
+  const parts = [{
+    text: words.standing[standing] || standing,
+    tone: standing === 'active' ? 'good' : STANDING_ENDED.has(standing) ? 'bad' : 'warn',
+  }];
+  if (standing === 'active' && began) {
+    const next = nextMonthlyRenewal(since, now);
+    parts.push({ text: words.renewal(dayText(next, now, locale)), tone: ahead(next) });
+  }
+  if (detail && began) parts.push({ text: words.since(dayText(since, now, locale, { year: 'always' })), tone: 'quiet' });
+  return parts;
+}
+
+/**
+ * The plan line's pieces, coloured by kind: a running plan green, an ended one
+ * red, one wanting attention yellow; the day ahead plain, and yellow once it is
+ * within three days; the start dimmed. All grey for an account that is off.
+ * @param {ReturnType<typeof planParts>} parts
+ * @param {ReturnType<typeof colors>} paint
+ * @param {boolean} [off]
+ */
+function paintPlan(parts, paint, off = false) {
+  const tone = {
+    good: paint.green, bad: paint.red, warn: paint.yellow,
+    date: (/** @type {string} */ v) => String(v), soon: paint.yellow, quiet: paint.dim,
+  };
+  return parts.map(p => (off ? paint.gray(p.text) : tone[p.tone](p.text))).join(paint.dim(' · '));
 }
 
 // "2 active / 3 known · distributing" — the running-sessions readout. While a

@@ -274,6 +274,9 @@ function makeAccount(acct, index) {
     // Claude subscription began (its profile), and when a ChatGPT one's paid
     // period ends (its id_token). Shown by status; nothing routes on them.
     subscriptionCreatedAt: Number.isFinite(acct.subscriptionCreatedAt) ? acct.subscriptionCreatedAt : null,
+    // Claude's word for the plan's standing (`active`, `canceled`), as its
+    // profile last gave it. Learned at runtime, never read from the config.
+    subscriptionStatus: /** @type {string|null} */ (null),
     subscriptionActiveUntil: Number.isFinite(acct.subscriptionActiveUntil) ? acct.subscriptionActiveUntil : null,
     priority: acct.priority || 0,
     // The operator's pick for where new sessions go first (`aipool prefer`).
@@ -4089,6 +4092,7 @@ export class AccountManager {
     for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro', 'subscriptionCreatedAt']) {
       if (profile[field] != null) account[field] = profile[field];
     }
+    if (profile.subscriptionStatus != null) account.subscriptionStatus = safeLine(String(profile.subscriptionStatus), 32);
   }
 
   /**
@@ -4385,6 +4389,7 @@ export class AccountManager {
         hasClaudeMax: a.hasClaudeMax,
         hasClaudePro: a.hasClaudePro,
         subscriptionCreatedAt: a.subscriptionCreatedAt,
+        subscriptionStatus: a.subscriptionStatus,
       };
       const adaptive = {
         burnRate: this.burnRateLearner.export(a.index),
@@ -4411,7 +4416,7 @@ export class AccountManager {
       for (const f of PERSISTED_QUOTA_FIELDS) {
         if (match.quota[f] != null) account.quota[f] = match.quota[f];
       }
-      for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro', 'subscriptionCreatedAt']) {
+      for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro', 'subscriptionCreatedAt', 'subscriptionStatus']) {
         if (match.profile?.[field] != null) account[field] = match.profile[field];
       }
       this.burnRateLearner.restore(account.index, match.adaptive?.burnRate);
@@ -4478,6 +4483,7 @@ export class AccountManager {
         priority: a.priority || 0,
         preferred: a.preferred === true,
         subscriptionCreatedAt: a.subscriptionCreatedAt ?? null,
+        subscriptionStatus: a.subscriptionStatus ?? null,
         subscriptionActiveUntil: a.subscriptionActiveUntil ?? null,
         // The attached TUI spreads these fields onto its own account objects
         // and sorts its rows by this one, so without it `aipool attach`

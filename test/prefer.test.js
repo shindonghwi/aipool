@@ -214,6 +214,13 @@ test('each platform gets its own Auto row and its accounts, one account or sever
   assert.equal(rows[4].entry, config.accounts[3]);
 });
 
+test('an account whose plan has ended says so in the list', () => {
+  const config = { accounts: [{ id: '1', name: 'a', type: 'oauth' }, { id: '2', name: 'b', type: 'oauth' }] };
+  const live = new Map([[standingKey(config.accounts[1]), { subscriptionStatus: 'canceled', quota: { unified7d: 0.05, unified7dReset: NOW + 100 * H } }]]);
+  const rows = preferRows(config, live, NOW);
+  assert.equal(rows[2].detail, 'subscription ended, its requests are refused');
+});
+
 test('what the config holds is marked current, platform by platform', () => {
   const config = {
     expiryRouting: { enabled: false },

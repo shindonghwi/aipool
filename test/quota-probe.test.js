@@ -299,32 +299,42 @@ test('prober learns missing quota tier metadata with the first quota refresh', a
   assert.equal(am.getQuotaSummary().accounts[0].tier.weight, 1);
 });
 
-// An account added before status showed the subscription start already has its
-// tier, so the tier check alone never asked the profile again and the date was
-// never learned.
-test('prober asks the profile once for a subscription start it does not have', async () => {
+// The plan's start and standing come from the profile. An account added before
+// status showed them already has its tier, so the tier check alone never asked
+// the profile again; and what a restart restores may no longer hold.
+test('prober asks the profile once per run for the plan\'s start and standing', async () => {
   const START = Date.parse('2026-09-14T12:15:11Z');
-  const am = new AccountManager([{ ...oauth('a'), rateLimitTier: 'default_claude_max_20x', hasClaudeMax: true }], 0.98);
+  const entry = () => ({ ...oauth('a'), rateLimitTier: 'default_claude_max_20x', hasClaudeMax: true });
+  const am = new AccountManager([entry()], 0.98);
   let asked = 0;
-  const prober = new Prober(am, {
+  let standing = 'active';
+  const options = manager => ({
     intervalMs: 0,
     probeFn: async () => ({ sevenDay: { utilization: 0.2, resetAt: 2000 } }),
-    profileFn: async () => { asked++; return { rateLimitTier: 'default_claude_max_20x', subscriptionCreatedAt: START }; },
+    profileFn: async () => { asked++; return { rateLimitTier: 'default_claude_max_20x', subscriptionCreatedAt: START, subscriptionStatus: standing }; },
     log: () => {},
+    manager,
   });
+  const prober = new Prober(am, options(am));
 
   await prober.probeAll();
   assert.equal(asked, 1);
   assert.equal(am.accounts[0].subscriptionCreatedAt, START);
-  assert.equal(am.getStatus().accounts[0].subscriptionCreatedAt, START);
+  const row = am.getStatus().accounts[0];
+  assert.deepEqual([row.subscriptionCreatedAt, row.subscriptionStatus], [START, 'active']);
 
   await prober.probeAll();
-  assert.equal(asked, 1, 'known now, so not asked again');
+  assert.equal(asked, 1, 'once per run, not on every refresh');
 
-  // It survives a restart with the rest of what the profile said.
-  const restarted = new AccountManager([{ ...oauth('a'), rateLimitTier: 'default_claude_max_20x', hasClaudeMax: true }], 0.98);
+  // Both survive a restart with the rest of what the profile said...
+  const restarted = new AccountManager([entry()], 0.98);
   restarted.restoreQuotaState(am.exportQuotaState());
-  assert.equal(restarted.accounts[0].subscriptionCreatedAt, START);
+  assert.deepEqual([restarted.accounts[0].subscriptionCreatedAt, restarted.accounts[0].subscriptionStatus], [START, 'active']);
+  // ...and the new run asks again, because the standing may have moved.
+  standing = 'canceled';
+  await new Prober(restarted, options(restarted)).probeAll();
+  assert.equal(asked, 2);
+  assert.equal(restarted.accounts[0].subscriptionStatus, 'canceled');
 });
 
 test('a profile that states no subscription start is asked once per run, not on every refresh', async () => {
@@ -340,6 +350,66 @@ test('a profile that states no subscription start is asked once per run, not on 
   await prober.probeAll();
   assert.equal(asked, 1);
   assert.equal(am.accounts[0].subscriptionCreatedAt, null);
+});
+
+// Cancelled and then taken up again inside one run: the once-per-run rule alone
+// would leave the account reading `canceled` until the next restart.
+test('a plan on record as cancelled is asked about again once its usage read works', async () => {
+  const am = new AccountManager([{ ...oauth('a'), rateLimitTier: 'default_claude_max_20x' }], 0.98);
+  let asked = 0;
+  let standing = 'active';
+  let refused = false;
+  const prober = new Prober(am, {
+    intervalMs: 0,
+    probeFn: async () => (refused
+      ? { error: 'HTTP 403: OAuth authentication is currently not allowed for this organization.', status: 403 }
+      : { sevenDay: { utilization: 0.2, resetAt: 2000 } }),
+    profileFn: async () => { asked++; return { subscriptionStatus: standing, subscriptionCreatedAt: 1 }; },
+    log: () => {},
+  });
+  await prober.probeAll();                       // first refresh of the run
+  assert.deepEqual([asked, am.accounts[0].subscriptionStatus], [1, 'active']);
+
+  refused = true; standing = 'canceled';
+  await prober.probeAll();                       // the plan ended
+  assert.deepEqual([asked, am.accounts[0].subscriptionStatus], [2, 'canceled']);
+
+  refused = false; standing = 'active';
+  await prober.probeAll();                       // subscribed again
+  assert.deepEqual([asked, am.accounts[0].subscriptionStatus], [3, 'active']);
+
+  await prober.probeAll();                       // active and already asked: left alone
+  assert.equal(asked, 3);
+});
+
+// A plan that ended shows up first as a 403 on the usage read, and the reading
+// that would have been followed by the profile never happens. The profile is
+// where upstream says in a word what the 403 only hints at.
+test('a usage read refused with 403 still asks the profile, which names a cancelled plan', async () => {
+  const am = new AccountManager([{ ...oauth('a'), rateLimitTier: 'default_claude_max_20x' }], 0.98);
+  let asked = 0;
+  const prober = new Prober(am, {
+    intervalMs: 0,
+    probeFn: async () => ({ error: 'HTTP 403: OAuth authentication is currently not allowed for this organization.', status: 403 }),
+    profileFn: async () => { asked++; return { subscriptionStatus: 'canceled', subscriptionCreatedAt: 1 }; },
+    log: () => {},
+  });
+  await prober.probeAll();
+  assert.equal(asked, 1);
+  assert.equal(am.getStatus().accounts[0].subscriptionStatus, 'canceled');
+  // The refresh itself is still reported as the failure it was.
+  assert.match(prober.getStatus().accounts[0].error, /^HTTP 403/);
+
+  // Another kind of failure is not a question about the plan.
+  const other = new AccountManager([oauth('b')], 0.98);
+  let askedOther = 0;
+  await new Prober(other, {
+    intervalMs: 0,
+    probeFn: async () => ({ error: 'HTTP 500', status: 500 }),
+    profileFn: async () => { askedOther++; return {}; },
+    log: () => {},
+  }).probeAll();
+  assert.equal(askedOther, 0);
 });
 
 // A third-party backend account is typed `oauth` with a static token (the

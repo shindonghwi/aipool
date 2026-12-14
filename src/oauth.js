@@ -288,6 +288,10 @@ export function normalizeProfile(data) {
     // so this is the one date about the plan there is. Left out when absent
     // rather than carried as an empty key.
     ...subscriptionStart(data.organization?.subscription_created_at),
+    // `active`, `canceled`, and whatever else upstream comes to say. What tells
+    // a plan that will be charged again from one that has ended.
+    ...(typeof data.organization?.subscription_status === 'string' && data.organization.subscription_status
+      && { subscriptionStatus: data.organization.subscription_status }),
   };
 }
 

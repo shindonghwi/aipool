@@ -45,3 +45,12 @@ test('profile normalization keeps the subscription start as a time', () => {
     assert.equal('subscriptionCreatedAt' in none, false, JSON.stringify(value));
   }
 });
+
+test('profile normalization keeps the plan\'s standing, when the profile gives one', () => {
+  const of = organization => oauth.normalizeProfile({ account: {}, organization });
+  assert.equal(of({ subscription_status: 'canceled' }).subscriptionStatus, 'canceled');
+  assert.equal(of({ subscription_status: 'active' }).subscriptionStatus, 'active');
+  for (const value of [undefined, null, '', 0, {}]) {
+    assert.equal('subscriptionStatus' in of({ subscription_status: value }), false, JSON.stringify(value));
+  }
+});

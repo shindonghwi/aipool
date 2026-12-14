@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { renderStatusCompact, renderStatus } from '../src/status-renderer.js';
+import { renderStatusCompact, renderStatus, nextMonthlyRenewal } from '../src/status-renderer.js';
 
 // The default `aipool status`, for the person using the fleet: can I keep
 // working, what is each account doing, how much is LEFT, anything to act on.
@@ -190,40 +190,170 @@ test('a picked account is named in the header in place of the routing mode', () 
   assert.doesNotMatch(rowOf(out, 'b'), /preferred/);
 });
 
-// The plan's own date sits beside the account's state. ChatGPT's login states
-// when the paid period ends; Claude's profile states only when the
-// subscription began, and that is shown as what it is, not as a renewal guess.
+// The plan's own line is the first under the account's name and state,
+// labelled like the rows below it. ChatGPT's login states when the paid period
+// ends. Claude's profile states only when the subscription began and whether it
+// is active: no renewal day and no billing interval. For an active plan the
+// next monthly charge is worked out from the start and labelled an estimate,
+// and the start follows it. The line is written in the reader's language, so
+// these tests name one.
 const DAY_MS = 24 * H;
 const NOON = Date.parse('2026-09-30T12:00:00Z');
+const HAS_KO = Intl.DateTimeFormat.supportedLocalesOf(['ko-KR']).length === 1;
+const NO_KO = !HAS_KO && 'this runtime has no Korean locale data';
+const renderIn = (s, locale) => renderStatusCompact(s, { color: false, now: NOW, locale });
+const planLine = (out, name, label = 'Plan') => cardOf(out, name).split('\n').find(l => l.startsWith(`    ${label} `)) ?? null;
+const claude = (s, fields) => { Object.assign(s.accounts[2], fields); return s; };
 
-test('a Codex account shows when its paid period ends, a Claude one when it subscribed', () => {
-  const s = status();
-  s.accounts[2].subscriptionCreatedAt = NOON - 16 * DAY_MS;                       // Sep 14
+test('a Codex account shows when its paid period ends, an active Claude one its estimated renewal', () => {
+  const s = claude(status(), { subscriptionStatus: 'active', subscriptionCreatedAt: Date.parse('2026-06-14T12:00:00Z') });
   s.accounts[3] = { ...s.accounts[3], provider: 'codex', subscriptionActiveUntil: NOON + 14 * DAY_MS }; // Oct 14
-  const out = render(s);
-  assert.match(rowOf(out, 'b'), /in use · 2 active {2}subscribed Sep 14$/);
-  assert.match(rowOf(out, 'c'), /ready {2}paid until Oct 14$/);
-  // No date on record: the line ends where it always did.
-  assert.match(rowOf(out, 'a'), /limit reached · back in 2d4h$/);
+  const out = renderIn(s, 'en-US');
+  assert.equal(planLine(out, 'b'), '    Plan    active · est. renewal Oct 14');
+  assert.equal(planLine(out, 'c'), '    Plan    paid until Oct 14');
+  // Right under the header, which ends where it always did.
+  assert.deepEqual(cardOf(out, 'b').split('\n').slice(0, 2), [rowOf(out, 'b'), planLine(out, 'b')]);
+  assert.match(rowOf(out, 'b'), /in use · 2 active$/);
+  // Nothing on record: no line.
+  assert.equal(planLine(out, 'a'), null);
 });
 
-test('a date far from now carries its year, and a paid period already over is not shown', () => {
+test('the estimate is the first monthly anniversary of the start still ahead', () => {
+  const at = iso => Date.parse(iso);
+  const next = (start, now) => new Date(nextMonthlyRenewal(at(start), at(now))).toISOString();
+  // Later the same day it began on: today.
+  assert.equal(next('2026-09-14T12:15:11Z', '2026-12-14T06:58:00Z'), '2026-12-14T12:15:11.000Z');
+  // An hour after that charge: a month on.
+  assert.equal(next('2026-09-14T12:15:11Z', '2026-12-14T13:15:11Z'), '2027-01-14T12:15:11.000Z');
+  // Over a year in, and across the turn of the year.
+  assert.equal(next('2025-12-10T11:34:50Z', '2026-12-14T06:58:00Z'), '2027-01-10T11:34:50.000Z');
+  // The first charge is a month after the start, never the start itself.
+  assert.equal(next('2026-09-14T12:00:00Z', '2026-09-14T12:00:01Z'), '2026-10-14T12:00:00.000Z');
+  // A day the month does not have falls on its last day, and comes back after.
+  assert.equal(next('2026-01-31T00:00:00Z', '2026-02-01T00:00:00Z'), '2026-02-28T00:00:00.000Z');
+  assert.equal(next('2026-01-31T00:00:00Z', '2026-03-01T00:00:00Z'), '2026-03-31T00:00:00.000Z');
+  assert.equal(next('2024-01-31T00:00:00Z', '2024-02-01T00:00:00Z'), '2024-02-29T00:00:00.000Z');
+});
+
+// The estimate is for a plan known to be running. A cancelled one is not
+// charged again, and one whose standing is unknown may have ended.
+test('only a plan upstream calls active gets a renewal estimate', () => {
+  const START = Date.parse('2026-09-14T12:00:00Z');
+  const line = fields => planLine(renderIn(claude(status(), fields), 'en-US'), 'b');
+  assert.equal(line({ subscriptionStatus: 'active', subscriptionCreatedAt: START }), '    Plan    active · est. renewal Oct 14');
+  assert.equal(line({ subscriptionStatus: 'canceled', subscriptionCreatedAt: START }), '    Plan    canceled');
+  assert.equal(line({ subscriptionStatus: 'past_due', subscriptionCreatedAt: START }), '    Plan    past_due');
+  assert.equal(line({ subscriptionCreatedAt: START }), null, 'a start alone says nothing about whether the plan still runs');
+  assert.equal(line({ subscriptionStatus: 'active' }), '    Plan    active', 'no start to work a day out from');
+});
+
+test('a paid period already over is not shown, and one a year out carries its year', () => {
   const s = status();
-  s.accounts[2].subscriptionCreatedAt = Date.parse('2025-03-02T12:00:00Z');
   s.accounts[3].subscriptionActiveUntil = NOON - DAY_MS; // the login that stated it is older than the period
-  const out = render(s);
-  assert.match(rowOf(out, 'b'), /subscribed Mar 2, 2025$/);
-  assert.match(rowOf(out, 'c'), /ready$/);
-  // Stale period, but the start is still a fact about the plan.
-  s.accounts[3].subscriptionCreatedAt = NOON - 40 * DAY_MS;
-  assert.match(rowOf(render(s), 'c'), /ready {2}subscribed Aug 21$/);
+  assert.equal(planLine(renderIn(s, 'en-US'), 'c'), null);
+  s.accounts[3].subscriptionActiveUntil = NOON + 300 * DAY_MS;
+  assert.equal(planLine(renderIn(s, 'en-US'), 'c'), '    Plan    paid until Jul 27, 2027');
 });
 
-test('status -v names the same date in the account header', () => {
+// A Korean reader gets the whole line in Korean: label, standing, phrases and
+// days. The label is two characters and four columns wide, and the row under
+// it has to start where the English ones do.
+test('the plan line is written in Korean for a Korean reader', { skip: NO_KO }, () => {
+  const s = claude(status(), { subscriptionStatus: 'active', subscriptionCreatedAt: Date.parse('2025-03-02T12:00:00Z') });
+  s.accounts[3] = { ...s.accounts[3], provider: 'codex', subscriptionActiveUntil: NOON + 14 * DAY_MS };
+  const out = renderIn(s, 'ko-KR');
+  assert.equal(planLine(out, 'b', '구독'), '    구독    활성 · 10월 2일 갱신 예상');
+  assert.equal(planLine(out, 'c', '구독'), '    구독    1월 14일까지 결제됨'.replace('1월', '10월'));
+  assert.equal(planLine(renderIn(claude(s, { subscriptionStatus: 'canceled' }), 'ko-KR'), 'b', '구독'), '    구독    해지됨');
+  // A standing there is no Korean word for is passed through as upstream said it.
+  assert.equal(planLine(renderIn(claude(s, { subscriptionStatus: 'on_hold' }), 'ko-KR'), 'b', '구독'), '    구독    on_hold');
+  // Nothing else in the output depends on the locale.
+  const withoutPlan = text => text.split('\n').filter(l => !/^ {4}(Plan|구독) /.test(l)).join('\n');
+  assert.equal(withoutPlan(out), withoutPlan(renderIn(claude(s, { subscriptionStatus: 'active' }), 'en-US')));
+});
+
+// One flat colour made `active` and `canceled` look alike, and the day to act
+// on no easier to find than the day the plan began.
+test('the plan line is coloured by what each piece means', () => {
+  const G = '\x1b[32m', R = '\x1b[31m', Y = '\x1b[33m', DIM = '\x1b[2m', GRAY = '\x1b[90m', END = '\x1b[0m';
+  const START = Date.parse('2026-06-14T12:00:00Z'); // next charge Oct 14, two weeks out
+  const coloured = (fields, account = 2) => {
+    const s = status();
+    Object.assign(s.accounts[account], fields);
+    const out = renderStatusCompact(s, { color: true, now: NOW, locale: 'en-US' });
+    return out.split('\n').find(l => l.includes('Plan')) ?? null;
+  };
+  const sep = `${DIM} · ${END}`;
+
+  // Running: green. The day ahead plain, the start dimmed.
+  assert.equal(coloured({ subscriptionStatus: 'active', subscriptionCreatedAt: START }),
+    `    ${DIM}Plan   ${END} ${G}active${END}${sep}est. renewal Oct 14`);
+  // Ended: red, and no day ahead.
+  assert.equal(coloured({ subscriptionStatus: 'canceled', subscriptionCreatedAt: START }),
+    `    ${DIM}Plan   ${END} ${R}canceled${END}`);
+  // Still a plan, wanting attention: yellow.
+  assert.match(coloured({ subscriptionStatus: 'past_due' }), new RegExp(`${Y.replace('[', '\\[')}past_due`));
+  // A charge within three days is yellow, and plain again past that.
+  const twoDaysOut = NOW + 2 * DAY_MS - 30 * DAY_MS; // began a month before a day two days ahead
+  assert.match(coloured({ subscriptionStatus: 'active', subscriptionCreatedAt: twoDaysOut }), /\x1b\[33mest\. renewal /);
+  assert.match(coloured({ provider: 'codex', subscriptionActiveUntil: NOW + 2 * DAY_MS }, 3), /\x1b\[33mpaid until /);
+  assert.match(coloured({ provider: 'codex', subscriptionActiveUntil: NOW + 9 * DAY_MS }, 3), /\x1b\[0m paid until /);
+  // An account that is off is grey throughout, like the rest of its card.
+  assert.equal(coloured({ subscriptionStatus: 'active', subscriptionCreatedAt: START }, 0),
+    `    ${DIM}Plan   ${END} ${GRAY}active${END}${sep}${GRAY}est. renewal Oct 14${END}`);
+});
+
+// Nothing but the profile says a plan is over: the account's own status stays
+// `active` and its last quota figures have headroom, so it read `ready` on the
+// line above a plan that said canceled.
+test('an account whose plan has ended is not ready, and is not counted as available', () => {
   const s = status();
-  s.accounts[2].subscriptionCreatedAt = NOON - 16 * DAY_MS;
-  const header = renderStatus(s, { color: false, now: NOW }).split('\n').find(l => l.includes('b@example.com (oauth'));
-  assert.match(header, /\(oauth, prio 0, subscribed Sep 14\)/);
+  s.accounts = [s.accounts[2], s.accounts[3]];            // b: in use · c: ready
+  Object.assign(s.accounts[1], { subscriptionStatus: 'canceled', subscriptionCreatedAt: Date.parse('2026-06-14T12:00:00Z') });
+  const out = renderIn(s, 'en-US');
+  assert.match(rowOf(out, 'c'), /^● c@example\.com {2}subscription ended$/);
+  // The card stops there. The bars under it would be the last figures of a
+  // plan that no longer exists, with room in them.
+  assert.equal(cardOf(out, 'c'), `${rowOf(out, 'c')}\n    Plan    canceled`);
+  assert.match(cardOf(renderIn(status(), 'en-US'), 'c'), /Weekly/, 'the same account, plan running, has its bars');
+  assert.match(out, /● 1 of 2 accounts available/);
+  assert.match(out, /Needs attention\n {2}c@example\.com: subscription ended — subscribe again at claude\.ai, or take it out: aipool disable/);
+
+  // The usage read on such an account fails too. That is the same fact, and
+  // is not listed as a second thing to look into.
+  s.probe = { accounts: [{ name: 'c@example.com', status: 'error', error: 'HTTP 403: OAuth authentication is currently not allowed for this organization.' }] };
+  const refused = renderIn(s, 'en-US');
+  assert.match(rowOf(refused, 'c'), /subscription ended$/);
+  assert.equal(refused.split('\n').filter(l => l.includes('c@example.com:')).length, 1);
+
+  // A standing that wants attention is not an ended plan, and neither is one never read.
+  s.probe = { accounts: [] };
+  s.accounts[1].subscriptionStatus = 'past_due';
+  assert.match(rowOf(renderIn(s, 'en-US'), 'c'), /ready$/);
+  delete s.accounts[1].subscriptionStatus;
+  assert.match(rowOf(renderIn(s, 'en-US'), 'c'), /ready$/);
+});
+
+test('a language with no words of its own gets English words and its own days', () => {
+  const s = claude(status(), { subscriptionStatus: 'active', subscriptionCreatedAt: Date.parse('2026-06-14T12:00:00Z') });
+  const line = planLine(renderIn(s, 'de-DE'), 'b');
+  assert.match(line, /^ {4}Plan {4}active · est\. renewal [^·]+$/);
+  assert.match(line, /14\. Okt\.|Oct 14/, 'German days where the runtime has them');
+});
+
+// The detailed view adds the day the plan began, with its year: what the
+// estimate was worked out from. Left out of the default line, where it made
+// three things of a line read for one.
+test('status -v gives the plan a row under the account, with the start beside the estimate', { skip: NO_KO }, () => {
+  const s = claude(status(), { subscriptionStatus: 'active', subscriptionCreatedAt: Date.parse('2026-06-14T12:00:00Z') });
+  const row = locale => {
+    const lines = renderStatus(s, { color: false, now: NOW, locale }).split('\n');
+    const header = lines.findIndex(l => l.includes('b@example.com (oauth'));
+    assert.doesNotMatch(lines[header], /subscribed|구독/);
+    return lines[header + 1];
+  };
+  assert.equal(row('en-US'), '  Plan     active · est. renewal Oct 14 · subscribed since Jun 14, 2026');
+  assert.equal(row('ko-KR'), '  구독     활성 · 10월 14일 갱신 예상 · 시작 2026년 6월 14일');
 });
 
 test('the mark stays on a picked account that is out for now, and a disabled one is not a pick', () => {

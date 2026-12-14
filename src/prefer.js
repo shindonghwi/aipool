@@ -44,6 +44,7 @@ function spanText(ms) {
 function standingText(row, now) {
   if (!row) return '';
   if (row.status === 'error' || row.unavailable === 'error') return 'error, cannot serve until it is logged in again';
+  if (['canceled', 'cancelled', 'unpaid', 'incomplete_expired'].includes(row.subscriptionStatus)) return 'subscription ended, its requests are refused';
   const parts = [];
   const used = row.quota?.unified7d;
   if (Number.isFinite(used)) parts.push(`${Math.round((1 - used) * 100)}% left`);

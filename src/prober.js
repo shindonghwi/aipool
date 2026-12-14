@@ -191,6 +191,12 @@ export class Prober {
       }
 
       if (!usage || usage.error) {
+        // A 403 on the usage read is how a plan that ended first shows up, and
+        // the profile is where upstream says so in a word. Asked here, since
+        // the reading below never happens for this account.
+        if (usage?.status === 403 && this.profileFn) {
+          this.am.applyProfileData(account.index, await this._withTimeout(this.profileFn(account.credential)));
+        }
         const finishedAt = Date.now();
         this._recordAccount(account, {
           status: usage?.error ? 'error' : 'timeout',
@@ -205,12 +211,17 @@ export class Prober {
       this.am.applyUsageData(account.index, usage);
       const missingTier = !account.rateLimitTier && !account.seatTier
         && account.hasClaudeMax == null && account.hasClaudePro == null;
-      // The subscription's start is in the same profile, and an account added
-      // before status showed it has none on record. Asked once per run: a
-      // profile that states no such date would otherwise be fetched on every
-      // refresh for an answer that is not coming.
-      const missingStart = account.subscriptionCreatedAt == null && !account.profileAsked;
-      if ((missingTier || missingStart) && this.profileFn) {
+      // The plan's start and its standing are in the same profile. Asked once
+      // per run whatever is already on record: the standing changes (a plan is
+      // cancelled, or taken up again) and what was saved before a restart may
+      // no longer hold. Not on every refresh, which would be a second upstream
+      // call each time for an answer that rarely moves.
+      //
+      // Except while the standing on record is not `active` and the usage read
+      // has just worked: that pair says the plan was taken up again, and the
+      // profile is asked until it agrees.
+      const standingStale = account.subscriptionStatus != null && account.subscriptionStatus !== 'active';
+      if ((missingTier || !account.profileAsked || standingStale) && this.profileFn) {
         const profile = await this._withTimeout(this.profileFn(account.credential));
         this.am.applyProfileData(account.index, profile);
         if (profile && !profile.error) account.profileAsked = true;
