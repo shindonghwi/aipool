@@ -15,6 +15,50 @@ export function readAgyStatus() {
   } catch { return null; }
 }
 
+// Past this a reading is called the last one seen rather than the current one:
+// the CLI reports on its own schedule, and only while it runs.
+export const AGY_STALE_MS = 600_000;
+
+/**
+ * How current a reading is, as the text beside its account: `observed` while it
+ * is recent, and after that when it was taken.
+ *
+ * The bare `last observed` said the same for ten minutes and for a month. The
+ * CLI only reports while it runs with its status-line hook on, so a reading can
+ * be any age, and one from four weeks back read as if it described today.
+ * @param {{observedAt: number}} data
+ * @param {number} [now]
+ */
+export function agyObserved(data, now = Date.now()) {
+  const age = now - data.observedAt;
+  if (!(age > AGY_STALE_MS)) return 'observed';
+  const minutes = Math.floor(age / 60_000);
+  const span = minutes < 60 ? `${minutes}m`
+    : minutes < 1440 ? `${Math.floor(minutes / 60)}h`
+      : `${Math.floor(minutes / 1440)}d`;
+  return `last observed ${span} ago`;
+}
+
+/**
+ * The share of a bucket's window still left, or null when the reading has no
+ * figure for it that holds now.
+ *
+ * A window that has reset since the reading was taken is one its figure no
+ * longer describes: what was used then is gone, and what has been used since
+ * was never reported. Drawn anyway, an old reading showed every window at the
+ * level it stood at weeks before.
+ * @param {Record<string, any>|null|undefined} bucket
+ * @param {number} [now]
+ * @returns {number|null}
+ */
+export function agyRemaining(bucket, now = Date.now()) {
+  if (!bucket) return null;
+  const remaining = bucket.remaining_fraction;
+  if (typeof remaining !== 'number' || remaining < 0 || remaining > 1) return null;
+  const reset = Date.parse(bucket.reset_time);
+  return Number.isFinite(reset) && reset <= now ? null : remaining;
+}
+
 /**
  * @param {{email: string, quota: Record<string, any>, observedAt: number}|null} data
  * @param {number} [now]

@@ -3,7 +3,7 @@ import { findFamilyBlock, modelGlobOverlaps, gatingUtilization, resolveMaxUsage,
 import { safeLine } from './safe-text.js';
 import { ROUTE_COLORS } from './config-ops.js';
 import { PROVIDERS, providerOf } from './provider.js';
-import { readAgyStatus } from './agy-status.js';
+import { readAgyStatus, agyObserved, agyRemaining } from './agy-status.js';
 import { RESET_CREDIT_MAX_AGE_MS, heldResetCredits, creditsLeftText, resetCreditsAside } from './codex-credits.js';
 
 const ESC = '\x1b[';
@@ -453,7 +453,7 @@ function platformsInUse(status, agy, now) {
     out.push({
       label: 'Antigravity',
       accounts: [{ name: nameText(agy.email) }],
-      note: now - agy.observedAt > AGY_STALE_MS ? 'last observed' : 'observed',
+      note: agyObserved(agy, now),
     });
   }
   return out;
@@ -492,10 +492,6 @@ function artifactsInUse(status) {
   return { row: { label, accounts: names.map(name => ({ name })), note: `default: Claude Code login · ${how}` }, problem };
 }
 
-// Past this an Antigravity reading is called the last one seen rather than the
-// current one: its CLI reports on its own schedule, and only while it runs.
-const AGY_STALE_MS = 600_000;
-
 /**
  * The Antigravity block: the quota the Antigravity CLI last reported through
  * its status line (see agy-status.js), or nothing when it never has.
@@ -506,18 +502,25 @@ const AGY_STALE_MS = 600_000;
  */
 function renderAgyStatus(lines, agy, paint, now) {
   if (!agy) return;
-  const stale = now - agy.observedAt > AGY_STALE_MS;
   lines.push(paint.bold('Antigravity'));
-  lines.push(`○ ${nameText(agy.email)}  ${paint.dim(stale ? 'last observed' : 'observed')}`);
+  lines.push(`○ ${nameText(agy.email)}  ${paint.dim(agyObserved(agy, now))}`);
+  let reported = 0;
+  let current = 0;
   for (const [label, key] of [['Gemini 5h', 'gemini-5h'], ['Gemini week', 'gemini-weekly'], ['Claude/GPT 5h', '3p-5h'], ['Claude/GPT week', '3p-weekly']]) {
     const bucket = agy.quota[key];
-    const remaining = bucket?.remaining_fraction;
-    if (typeof remaining !== 'number' || remaining < 0 || remaining > 1) continue;
+    // Asked as of the start of time, when no window had reset: is there a
+    // figure at all, whatever has become of its window.
+    if (agyRemaining(bucket, -Infinity) != null) reported++;
+    const remaining = agyRemaining(bucket, now);
+    if (remaining == null) continue;
+    current++;
     const used = 1 - remaining;
     const resetTs = parseTs(bucket.reset_time);
     const reset = resetTs && resetTs > now ? `resets in ${formatDuration(resetTs - now)}` : '';
     lines.push(`    ${paint.dim(label.padEnd(15))} ${usageBar(used, paint, null, { width: COMPACT_BAR })} ${formatPercent(used).padStart(4)}  ${paint.dim(reset)}`.trimEnd());
   }
+  // Said, not left blank: an account with nothing under it reads as a fault.
+  if (reported && !current) lines.push(`    ${paint.dim('no current figures: every window in this reading has reset since')}`);
   lines.push('');
 }
 

@@ -366,7 +366,50 @@ test('Antigravity is listed with the account its CLI last reported', () => {
   const agy = { email: 'g@example.com', quota: {}, observedAt: NOW - 60_000 };
   assert.equal(nowUsing(renderWith(bothPlatforms(), agy)).Antigravity, 'g@example.com  observed');
   const old = { ...agy, observedAt: NOW - 3600_000 };
-  assert.equal(nowUsing(renderWith(bothPlatforms(), old)).Antigravity, 'g@example.com  last observed');
+  assert.equal(nowUsing(renderWith(bothPlatforms(), old)).Antigravity, 'g@example.com  last observed 1h ago');
+});
+
+// The CLI reports only while it runs with its status-line hook on, so a reading
+// can be any age. A month-old one read `last observed`, the same as one from
+// eleven minutes back, over four bars at the level its windows stood at before
+// they reset.
+const DAY = 86400_000;
+const agyBlock = out => {
+  const lines = out.split('\n');
+  const at = lines.indexOf('Antigravity');
+  return at < 0 ? null : lines.slice(at, lines.indexOf('', at));
+};
+const agyReading = (age, quota) => ({ email: 'g@example.com', observedAt: NOW - age, quota });
+const bucket = (remaining, resetAt) => ({ remaining_fraction: remaining, reset_time: new Date(resetAt).toISOString() });
+
+test('an old Antigravity reading says how old, and draws no bar for a window that has reset', () => {
+  const taken = NOW - 28 * DAY;
+  const block = agyBlock(renderWith(bothPlatforms(), agyReading(28 * DAY, {
+    'gemini-5h': bucket(1, taken + 5 * 3600_000),
+    'gemini-weekly': bucket(1, taken + 7 * DAY),
+    '3p-5h': bucket(0.4, taken + 5 * 3600_000),
+    '3p-weekly': bucket(0.4, taken + 7 * DAY),
+  })));
+  assert.deepEqual(block, [
+    'Antigravity',
+    '○ g@example.com  last observed 28d ago',
+    '    no current figures: every window in this reading has reset since',
+  ]);
+});
+
+test('a window still running is drawn from an older reading, beside its age', () => {
+  const block = agyBlock(renderWith(bothPlatforms(), agyReading(6 * 3600_000, {
+    'gemini-5h': bucket(0.9, NOW - 3600_000),      // reset an hour ago
+    'gemini-weekly': bucket(0.75, NOW + 2 * DAY),  // still the same week
+  })));
+  assert.equal(block[1], '○ g@example.com  last observed 6h ago');
+  assert.equal(block.length, 3, 'one bar: the week, not the five hours that have rolled');
+  assert.match(block[2], /^ {4}Gemini week .* 25% {2}resets in 2d$/);
+});
+
+test('a reading that never carried a figure gets no line about resets', () => {
+  assert.deepEqual(agyBlock(renderWith(bothPlatforms(), agyReading(28 * DAY, {}))),
+    ['Antigravity', '○ g@example.com  last observed 28d ago']);
 });
 
 test('a single-platform pool still names its account', () => {

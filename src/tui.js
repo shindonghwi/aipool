@@ -1,5 +1,5 @@
 import { createWriteStream } from 'node:fs';
-import { readAgyStatus } from './agy-status.js';
+import { readAgyStatus, agyObserved, agyRemaining } from './agy-status.js';
 import { gatingUtilization } from './model.js';
 import { importCredentials, fetchProfile } from './oauth.js';
 import {
@@ -1823,17 +1823,19 @@ export class TUI {
 
     const agy = this.config.agyStatus ? readAgyStatus() : null;
     if (agy) {
-      const stale = Date.now() - agy.observedAt > 10 * 60_000;
+      const seen = agyObserved(agy);
       lines.push('');
       lines.push(paneTitle('Antigravity', W));
-      const email = safeLine(String(agy.email), Math.max(8, W - 18));
-      lines.push(`  ${bold(email)} ${dim(stale ? '(used · last observed)' : '(used)')}`);
+      const tag = seen === 'observed' ? '(used)' : `(used · ${seen})`;
+      const email = safeLine(String(agy.email), Math.max(8, W - tag.length - 4));
+      lines.push(`  ${bold(email)} ${dim(tag)}`);
       for (const [label, prefix] of [['Gemini', 'gemini'], ['Claude / GPT', '3p']]) {
         const cells = [`  ${label.padEnd(12)}`];
         for (const [caption, suffix, windowMs] of [['5h', '5h', FIVE_HOUR_MS], ['Week', 'weekly', SEVEN_DAY_MS]]) {
           const bucket = agy.quota[`${prefix}-${suffix}`];
-          const remaining = bucket?.remaining_fraction;
-          if (typeof remaining !== 'number' || remaining < 0 || remaining > 1) continue;
+          // A window that has reset since the reading has no figure to draw.
+          const remaining = agyRemaining(bucket);
+          if (remaining == null) continue;
           const reset = bucket.reset_time ? Date.parse(bucket.reset_time) : null;
           cells.push(` ${dim(caption)} ${bar(1 - remaining, W >= 80 ? 16 : 10, Number.isFinite(reset) ? reset : null, windowMs)}`);
         }
