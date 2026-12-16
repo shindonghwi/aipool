@@ -933,7 +933,7 @@ async function loginCodexCommand() {
   // account would fail on its next restart. So the upsert runs against a fresh
   // read of the file, and only this account's row is touched.
   let saved = true;
-  await atomicConfigUpdate(async config => {
+  const savedConfig = await atomicConfigUpdate(async config => {
     const name = argValue('--name') || creds.email
       || `codex-${config.accounts.filter(a => a.provider === 'codex').length + 1}`;
 
@@ -976,7 +976,10 @@ async function loginCodexCommand() {
     config.accounts.push(account);
     console.log(`Added account "${account.name}"${creds.planType ? ` (${creds.planType})` : ''}`);
   });
-  if (saved) console.log(`Saved to ${getConfigPath()}`);
+  if (saved) {
+    console.log(`Saved to ${getConfigPath()}`);
+    await notifyRunningServer(savedConfig);
+  }
 }
 
 async function loginCommand() {
