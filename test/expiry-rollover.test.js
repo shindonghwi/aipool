@@ -1879,7 +1879,8 @@ test('a hand-back keeps the fleet on the reading it restores and holds no roll i
   // hand-back restored rolls away again before any request is served on it, and
   // the next hand-back does not hold it a second time, or two accounts that have
   // each rolled would trade their rolls for ever.
-  const am = mgr(['a', 'b', 'c'], ON, { distributeSessions: true });
+  // After both rolls the pressure band admits two dates, so load can force a bounce.
+  const am = mgr(['a', 'b', 'c'], { ...ON, strategy: 'pressure' }, { distributeSessions: true });
   for (const [i, hours] of [[0, 10], [1, 20], [2, 30]]) bucket(am, i, 'unified7d', 0.4, hours);
 
   assert.equal(serve(am, 's1', OPUS).name, 'a', 'the fixture must start on a');
@@ -2119,7 +2120,8 @@ test('two accounts that have each rolled come to rest after one bounce', () => {
   // next request sees the roll again and the reset switch fires again. Held on
   // every departure, two rolls would trade places for ever; handed back once,
   // the fleet bounces once and rests.
-  const am = mgr(['a', 'b', 'c'], ON, { distributeSessions: true });
+  // After both rolls the pressure band admits two dates, so load can force a bounce.
+  const am = mgr(['a', 'b', 'c'], { ...ON, strategy: 'pressure' }, { distributeSessions: true });
   for (const [i, hours] of [[0, 10], [1, 20], [2, 30]]) bucket(am, i, 'unified7d', 0.4, hours);
   const ex = new Set([1]);
 
@@ -2143,7 +2145,8 @@ test('two accounts that have each rolled come to rest after one bounce', () => {
 // Opus bucket more spent than the shared window, OPUS rests that reading under
 // scoped:opus and HAIKU, which has no bucket of its own, under the shared window.
 function mixedFleet() {
-  const am = mgr(['a', 'b', 'c'], ON, { distributeSessions: true });
+  // After both rolls the pressure band admits two dates, so load can force a bounce.
+  const am = mgr(['a', 'b', 'c'], { ...ON, strategy: 'pressure' }, { distributeSessions: true });
   for (const [i, hours] of [[0, 10], [1, 20], [2, 30]]) {
     bucket(am, i, 'unified7d', 0.4, hours);
     scoped(am, i, 'opus', 0.5, hours);
@@ -2711,7 +2714,7 @@ test('an account known to be nearly spent does not win on having fewer sessions'
   // reported. But a bounded absence is not an unknown, and admitting it as a
   // discovery would let a 95%-spent account into the band and then win on load,
   // because load is compared before pressure.
-  const am = mgr(['spent-clockless', 'ample-expiring'], ON, { distributeSessions: true });
+  const am = mgr(['spent-clockless', 'ample-expiring'], { ...ON, strategy: 'pressure' }, { distributeSessions: true });
   const q = am.accounts[0].quota;
   q.unified7dFable = 0.95;        // measured, and nearly gone
   q.unified7dFableReset = null;   // with no clock

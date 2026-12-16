@@ -50,10 +50,10 @@ test('expiry with no argument reports the setting, which is on unless the config
   const path = await writeConfig();
   const res = await runCli(path, ['expiry']);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /Expiry routing: on \(tolerance 1\.5\)/);
+  assert.match(res.stdout, /Expiry routing: on \(earliest reset\)/);
 
   const off = await runCli(await writeConfig({ enabled: false }), ['expiry']);
-  assert.match(off.stdout, /Expiry routing: off \(tolerance 1\.5\)/);
+  assert.match(off.stdout, /Expiry routing: off/);
   // Stated, only a literal true is on: a hand-edited "false" is a truthy string.
   const handEdited = await runCli(await writeConfig({ enabled: 'false' }), ['expiry']);
   assert.match(handEdited.stdout, /Expiry routing: off/);
@@ -87,7 +87,10 @@ test('expiry on --tolerance sets the band width', async () => {
   const path = await writeConfig();
   const res = await runCli(path, ['expiry', 'on', '--tolerance', '2']);
   assert.equal(res.code, 0, res.stderr);
-  assert.deepEqual(await readExpiry(path), { enabled: true, tolerance: 2 });
+  assert.deepEqual(await readExpiry(path), { enabled: true, strategy: 'pressure', tolerance: 2 });
+  assert.match((await runCli(path, ['expiry'])).stdout, /pressure, tolerance 2/);
+  assert.equal((await runCli(path, ['expiry', 'on'])).code, 0);
+  assert.equal((await readExpiry(path)).strategy, 'earliest');
 });
 
 test('expiry off turns it off', async () => {

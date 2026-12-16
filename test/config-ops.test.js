@@ -238,7 +238,7 @@ test('expiry routing is switched on and off, keeping the rest of its block', () 
   assert.equal(setExpiryRouting(config, { enabled: true, tolerance: 2 }), true);
   assert.equal(config.expiryRouting.tolerance, 2);
   assert.equal(setExpiryRouting(config, { enabled: false }), true);
-  assert.deepEqual(config.expiryRouting, { enabled: false, preempt: false, tolerance: 2 });
+  assert.deepEqual(config.expiryRouting, { enabled: false, preempt: false, strategy: 'pressure', tolerance: 2 });
 
   // A config that does not say is on, so only turning it off is a change.
   const bare = {};

@@ -21,7 +21,7 @@ function mgr(names, opts = {}) {
 }
 
 // The knob as these tests spell it, so no call site can mean "off" by omission.
-const ON = { enabled: true };
+const ON = { enabled: true, strategy: 'pressure' };
 const OFF = undefined;
 
 // A request's exclusion set, empty. With the knob on the refresh spends a session
@@ -368,7 +368,7 @@ test('a clockless account still outranks measured quota it genuinely beats', () 
 
 test('the band narrows and widens with the tolerance ratio', () => {
   const bandNames = tolerance => {
-    const am = drainFleet({ expiry: { enabled: true, tolerance } });
+    const am = drainFleet({ expiry: { enabled: true, strategy: 'pressure', tolerance } });
     return am._bandedCandidates().map(a => a.name);
   };
   // b is the maximum; a is 3.8x behind it and c is 9.5x behind.
@@ -390,7 +390,7 @@ test('an operator\'s priority order still wins outright over pressure', () => {
   const am = new AccountManager([
     oauth('cheap', { priority: 1 }),
     oauth('preferred', { priority: 0 }),
-  ], 0.98, { expiryRouting: { enabled: true } });
+  ], 0.98, { expiryRouting: { enabled: true, strategy: 'pressure' } });
   bucket(am, 0, 'unified7d', 0.01, 1);   // enormous pressure, wrong tier
   bucket(am, 1, 'unified7d', 0.90, 100); // feeble pressure, the preferred tier
   assert.equal(am.selectActiveAccount().name, 'preferred');
@@ -458,7 +458,7 @@ test('path 2: inside the band, pressure breaks a load tie ahead of the reset', (
 
 test('path 2: load still spreads sessions across the accounts the band admitted', () => {
   // The band is a set, not a sort: within it the #109 protection is unchanged.
-  const am = mgr(['a', 'b'], { expiry: { enabled: true, tolerance: 10 }, distributeSessions: true });
+  const am = mgr(['a', 'b'], { expiry: { enabled: true, strategy: 'pressure', tolerance: 10 }, distributeSessions: true });
   bucket(am, 0, 'unified7d', 0.5, 10);
   bucket(am, 1, 'unified7d', 0.5, 10);
   const first = am.getActiveAccount(null, OPUS, null, 'sess-1');
@@ -493,7 +493,7 @@ test('path 3: a band member with strictly worse pressure is still refused', () =
   // is not what stops it. The rank comparison is the guard that does, and the two
   // are different properties: one says worth spending, the other says not worse.
   const build = () => {
-    const am = mgr(['cur', 'b'], { expiry: { enabled: true, tolerance: 100 } });
+    const am = mgr(['cur', 'b'], { expiry: { enabled: true, strategy: 'pressure', tolerance: 100 } });
     bucket(am, 0, 'unified7d', 0.05, 10);
     bucket(am, 1, 'unified7d', 0.95, 2);
     am.accounts[1].quota.unified5h = 0.5;

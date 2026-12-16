@@ -1267,7 +1267,7 @@ export class AccountManager {
 
     // The SAME candidate set the even walk uses, so adaptive cannot quietly
     // bypass expiry routing: with it off this is every eligible account, and
-    // with it on it is the top pressure band — which is where that feature
+    // with it on it is the earliest reset or the opt-in pressure band, where it
     // intends distribution to spread (see _topPressureBand). Adaptive then
     // decides WITHIN the admitted set, which is the layering the two want:
     // expiry picks which windows are urgent, adaptive picks which of those to
@@ -1335,7 +1335,7 @@ export class AccountManager {
 
   /** Best-available biased toward the fewest active sessions, so new sessions
    * spread across equal-priority accounts instead of funnelling onto one. Order:
-   * priority → [top pressure band, when expiry routing is on] → fewest active
+   * priority → [expiry selection, when enabled] → fewest active
    * sessions → fewest in-flight → highest expiry pressure (inert when expiry
    * routing is off) → soonest weekly reset (the existing tiebreak). */
   _pickLeastLoadedEven(exclude = null, model = null, advisorModel = null) {
@@ -1622,6 +1622,11 @@ export class AccountManager {
     const allowed = account => account && !excluded?.has(account.index);
     const pinned = this._pinnedAccountForModel(model);
     if (allowed(pinned) && this._isAvailable(pinned, model)) return pinned.index;
+    // With distribution on, preview a fresh conversation, not the shared
+    // cursor from before the last assignment.
+    if (this.distributeSessions && this._earliestResetFirst) {
+      return this._pickLeastLoaded(excluded, model)?.index ?? null;
+    }
     const currentIndex = this._currentIndexForProvider(provider);
     const current = this.accounts[currentIndex];
     if (current && this._isAvailable(current, model)) {
@@ -1670,6 +1675,7 @@ export class AccountManager {
     // A live entitlement cooldown is evidence, not a stale quota estimate. Do
     // not let the all-unavailable probe path defeat it immediately.
     if (this._entitlementDenied(account)) return false;
+    if (this._earliestResetFirst && planEnded(account)) return false;
     // A 429 hold is respected verbatim at first, but a hold is a snapshot: the
     // 429 that armed it may itself have been transient (e.g. the retry burst
     // after a network flap), and while it lasts NOTHING revalidates it — so a
@@ -2117,7 +2123,9 @@ export class AccountManager {
     // read as available against that contract and, being falsy, made
     // unavailableLine drop the row — so the one state added to make a refusal
     // explainable was the only one that printed no explanation (#258).
-    if (this._entitlementDenied(account)) return 'entitlement';
+    // An ended plan can still have the earliest cached reset long after its
+    // cooldown lapses. Keep it out until a profile refresh reports it active.
+    if (this._entitlementDenied(account) || (this._earliestResetFirst && planEnded(account))) return 'entitlement';
 
     // Check rate limit expiry
     if (account.status === 'throttled' && account.rateLimitedUntil) {
@@ -2402,6 +2410,10 @@ export class AccountManager {
     return current && this._routeAllows(current, model) ? current.index : null;
   }
 
+  get _earliestResetFirst() {
+    return this.expiryRouting?.enabled && this.expiryRouting.strategy === 'earliest';
+  }
+
   /**
    * The config key is provisional: #176 proposes a `routingStrategy` enum for
    * the adjacent drain-concentration problem, and a value such as `"expiry"` is
@@ -2415,6 +2427,7 @@ export class AccountManager {
     const wasWatching = !!(this.expiryRouting?.enabled && this.expiryRouting?.preempt);
     this.expiryRouting = {
       enabled: c.enabled === true,
+      strategy: c.strategy === 'pressure' ? 'pressure' : 'earliest',
       tolerance: typeof c.tolerance === 'number' && Number.isFinite(c.tolerance)
         ? Math.max(1, c.tolerance)
         : 1.5,
@@ -2515,7 +2528,7 @@ export class AccountManager {
    * order and not a branch someone has to keep correct.
    */
   _rankedPressures(candidates, model, now) {
-    if (!this.expiryRouting.enabled) {
+    if (!this.expiryRouting?.enabled || this._earliestResetFirst) {
       return candidates.map(() => pressureRank({ kind: 'absent', reason: 'expiry-routing-off' }));
     }
     return this._bandSnapshot(candidates, model, now).accounts
@@ -2529,9 +2542,15 @@ export class AccountManager {
    * having fewer sessions, since load is compared before pressure. It is still
    * selected when nothing above the floor is available, which keeps its window
    * discoverable, and an account with no reading at all is never held off.
+   * @param {Array<Record<string, any>>} candidates
+   * @param {string|null} model
+   * @param {number} now
    */
   _belowBandFloor(candidates, model, now) {
-    if (!this.expiryRouting.enabled) return candidates.map(() => 0);
+    // With no reported resets, retain the discovery bias for accounts
+    // without readings and avoid sending all sessions to a nearly spent one.
+    if (!this.expiryRouting?.enabled || (this._earliestResetFirst
+        && candidates.some(a => this._rankingReset(a, model)))) return candidates.map(() => 0);
     const snapshot = this._bandSnapshot(candidates, model, now);
     const decision = decideBand(snapshot);
     const bounds = snapshot.accounts.map(a => {
@@ -2577,7 +2596,7 @@ export class AccountManager {
 
   /**
    * The accounts a selection pass may choose from: everything eligible for this
-   * request, narrowed to the top pressure band when expiry routing is on.
+   * request, narrowed to the earliest reset or the configured pressure band.
    * `_isAvailable` excludes accounts at or above the switch threshold. Shared by
    * both selection loops so they cannot disagree on the candidate set.
    */
@@ -2596,7 +2615,21 @@ export class AccountManager {
     // provider's subscriptions, so a pick never reaches across platforms.
     const preferred = eligible.filter(a => this._isPick(a));
     if (preferred.length) return preferred;
-    return this._topPressureBand(eligible, model);
+    if (!this._earliestResetFirst) return this._topPressureBand(eligible, model);
+
+    const priority = Math.min(...eligible.map(a => a.priority || 0));
+    const tier = eligible.filter(a => (a.priority || 0) === priority);
+    if (tier.length < 2) return tier;
+
+    // Availability already applied the shared and model-specific thresholds.
+    // Remaining volume must not divert a nearly spent week to a later one.
+    // A tie leaves distribution in charge, as does a fleet with no clocks.
+    const resets = tier.map(a => {
+      const reset = this._rankingReset(a, model);
+      return Number.isFinite(reset) && reset > 0 ? reset : Infinity;
+    });
+    const earliest = Math.min(...resets);
+    return tier.filter((_, i) => resets[i] === earliest);
   }
 
   /**

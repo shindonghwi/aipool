@@ -21,7 +21,7 @@
   "skipPermissions": true,
   "expiryRouting": {
     "enabled": true,
-    "tolerance": 1.5,
+    "strategy": "earliest",
     "preempt": true
   },
   "accounts": [

@@ -246,7 +246,7 @@ export function setDistribution(config, mode) {
 }
 
 /**
- * Turn expiry-pressure routing on or off, and optionally set its tolerance.
+ * A tolerance explicitly selects pressure routing. Plain "on" restores earliest reset.
  * Other fields already in the block (`preempt`) are kept. Returns whether the
  * config changed.
  * @param {Record<string, any>} config
@@ -255,14 +255,20 @@ export function setDistribution(config, mode) {
 export function setExpiryRouting(config, { enabled, tolerance }) {
   if (typeof enabled !== 'boolean') throw new ConfigOpError('Expiry routing is on or off.');
   if (tolerance !== undefined && !(typeof tolerance === 'number' && Number.isFinite(tolerance) && tolerance >= 1)) {
-    throw new ConfigOpError('The tolerance is a ratio of 1 or more (1 = strictly the soonest-expiring account).');
+    throw new ConfigOpError('The tolerance is a ratio of 1 or more (1 = highest pressure only).');
   }
   const current = config.expiryRouting && typeof config.expiryRouting === 'object' ? config.expiryRouting : {};
   const next = { ...current, enabled };
-  if (tolerance !== undefined) next.tolerance = tolerance;
+  if (tolerance !== undefined) {
+    next.strategy = 'pressure';
+    next.tolerance = tolerance;
+  } else if (enabled && current.strategy === 'pressure') {
+    next.strategy = 'earliest';
+  }
   // Compared as the server applies the block: on when it does not say, and
   // otherwise only a literal `true` is on.
   const changed = expiryRoutingSetting(config).enabled !== enabled
+    || current.strategy !== next.strategy
     || (tolerance !== undefined && current.tolerance !== tolerance);
   if (changed) config.expiryRouting = next;
   return changed;

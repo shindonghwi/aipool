@@ -1967,15 +1967,15 @@ async function thresholdCommand() {
 async function expiryCommand() {
   const config = await loadOrCreateConfig();
   const arg = args[1];
-  const current = config.expiryRouting && typeof config.expiryRouting === 'object' ? config.expiryRouting : {};
+  const current = expiryRoutingSetting(config);
   const tolerance = typeof current.tolerance === 'number' ? current.tolerance : 1.5;
 
   if (arg === undefined) {
-    console.log(`Expiry routing: ${expiryRoutingSetting(config).enabled ? 'on' : 'off'} (tolerance ${tolerance})`);
-    console.log('On: new sessions go to the account whose weekly quota would otherwise expire');
-    console.log('unspent first — the most left per hour until its reset. Accounts within');
-    console.log('`tolerance` times the best share the new sessions; sessions already running');
-    console.log('keep their account, so turning it on moves nothing mid-conversation.');
+    const strategy = current.strategy === 'pressure' ? `pressure, tolerance ${tolerance}` : 'earliest reset';
+    console.log(`Expiry routing: ${current.enabled ? `on (${strategy})` : 'off'}`);
+    console.log('Use "expiry on" to spend the earliest weekly reset first until the switch threshold.');
+    console.log('Add --tolerance to share new sessions by weekly quota left per hour until reset.');
+    console.log('Existing conversations keep their account while eligible.');
     await printExpiryOrder(config);
     console.log(`\nSet with: aipool expiry <on|off> [--tolerance ${tolerance}]`);
     return;
@@ -1993,9 +1993,9 @@ async function expiryCommand() {
   const changed = applyOrExit(() => setExpiryRouting(config, { enabled, tolerance: nextTolerance }));
   // Unchanged is not rewritten, but the server is still told, as `distribute` does.
   if (changed) await saveConfig(config);
-  console.log(enabled
-    ? `Expiry routing on — new sessions go to the account whose weekly quota expires unspent first (tolerance ${config.expiryRouting?.tolerance ?? tolerance}).`
-    : 'Expiry routing off — new sessions are placed by the distribution mode alone.');
+  if (!enabled) console.log('Expiry routing off — new sessions are placed by the distribution mode alone.');
+  else if (nextTolerance !== undefined) console.log(`Expiry routing on (pressure, tolerance ${nextTolerance}).`);
+  else console.log('Expiry routing on (earliest reset).');
   await notifyRunningServer(config);
   if (enabled) await printExpiryOrder(config);
 }
@@ -2097,8 +2097,8 @@ async function preferCommand() {
   await notifyRunningServer(config);
 }
 
-// The order a running server would spend the fleet in right now, by the
-// pressure it publishes: weekly headroom per hour until that window resets.
+// Show shared weekly windows separately for each provider. A family with
+// its own quota (e.g. Fable) can have a different order.
 /** @param {Record<string, any>} config */
 async function printExpiryOrder(config) {
   const port = config?.proxy?.port;
@@ -2111,21 +2111,31 @@ async function printExpiryOrder(config) {
     });
     data = await res.json();
   } catch { return; }
-  const rows = (Array.isArray(data?.accounts) ? data.accounts : [])
-    .filter((/** @type {any} */ a) => !a.disabled && Number.isFinite(a.pressure))
-    .sort((/** @type {any} */ a, /** @type {any} */ b) => b.pressure - a.pressure);
-  if (!rows.length) return;
-  const best = rows[0].pressure;
-  console.log('\nSpend order right now (weekly left, time to reset):');
-  rows.forEach((/** @type {any} */ a, /** @type {number} */ i) => {
-    const used = a.quota?.unified7d;
-    const left = Number.isFinite(used) ? `${Math.round((1 - used) * 100)}% left` : 'unknown';
-    const rawReset = a.quota?.unified7dReset;
-    const resetAt = typeof rawReset === 'number' ? rawReset : Date.parse(rawReset);
-    const reset = Number.isFinite(resetAt) && resetAt > Date.now() ? `resets in ${formatHours(resetAt - Date.now())}` : '';
-    const share = best > 0 ? ` ${Math.round((a.pressure / best) * 100)}%` : '';
-    console.log(`  ${i + 1}. ${sanitizeText(String(a.name)).slice(0, 64).padEnd(34)} ${left.padEnd(10)} ${reset}${i ? `  (pressure${share} of #1)` : ''}`);
-  });
+  const routing = data?.expiryRouting;
+  if (!routing?.enabled) return;
+  const pressure = routing.strategy !== 'earliest'; // older servers only support pressure
+  if (!routing.strategy && expiryRoutingSetting(config).strategy !== 'pressure') {
+    console.log('The running server still uses pressure routing. Restart it to apply earliest reset.');
+  }
+  const now = Date.now();
+  const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+  for (const { id, label } of Object.values(PROVIDERS)) {
+    const rows = accounts.filter((/** @type {any} */ a) =>
+      providerOf(a) === id && !a.disabled && !a.unavailable && !planEnded(a));
+    if (!rows.length) continue;
+    const reset = (/** @type {any} */ a) => a.quota?.unified7dReset > now ? a.quota.unified7dReset : Infinity;
+    rows.sort((/** @type {any} */ a, /** @type {any} */ b) =>
+      Number(!!b.preferred) - Number(!!a.preferred) || (a.priority || 0) - (b.priority || 0)
+      || (pressure ? (b.pressure ?? Infinity) - (a.pressure ?? Infinity) : 0)
+      || reset(a) - reset(b));
+    console.log(`\n${label} · shared weekly quota (${pressure ? 'pressure' : 'earliest reset'}):`);
+    rows.forEach((/** @type {any} */ a, /** @type {number} */ i) => {
+      const used = a.quota?.unified7d;
+      const left = Number.isFinite(used) ? `${Math.round((1 - used) * 100)}% left` : 'unknown';
+      const when = Number.isFinite(reset(a)) ? `resets in ${formatHours(reset(a) - now)}` : 'reset unknown';
+      console.log(`  ${i + 1}. ${sanitizeText(String(a.name)).slice(0, 64).padEnd(34)} ${left.padEnd(10)} ${when}`);
+    });
+  }
 }
 
 /** @param {number} ms */
@@ -2640,9 +2650,9 @@ Commands:
                       Spread new sessions across equal-priority accounts, each
                       pinned to its own for cache reuse (on by default);
                       'adaptive' spreads by remaining weekly credit and load
-  expiry [on|off]     Send new sessions to the account whose weekly quota would
-                      expire unspent first (on by default; --tolerance N widens
-                      the band; no argument shows the current spend order)
+  expiry [on|off]     Use the earliest weekly reset until the switch threshold
+                      (default). Add --tolerance N to rank by quota left per hour.
+                      No argument shows the current spend order.
   prefer [NAME|auto]  Choose, per platform, the account new sessions go to
                       first. No argument lists Auto and the accounts under
                       each platform: space marks one, Apply saves. It holds

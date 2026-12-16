@@ -22,9 +22,9 @@ import { planEnded } from './plan-standing.js';
  * @param {Record<string, any>} config
  */
 export function autoModeText(config) {
-  return expiryRoutingSetting(config).enabled
-    ? 'soonest-expiring quota first'
-    : 'no account first';
+  const expiry = expiryRoutingSetting(config);
+  if (!expiry.enabled) return 'no account first';
+  return expiry.strategy === 'pressure' ? 'quota left per hour' : 'soonest-expiring quota first';
 }
 
 /** @param {number} ms */

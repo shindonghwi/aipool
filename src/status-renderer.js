@@ -244,7 +244,8 @@ export function renderStatusCompact(status, { color = process.stdout.isTTY, now 
   // header would be sending the reader to an account nothing goes to.
   const picked = all.filter((/** @type {any} */ a) => a?.preferred && !a.disabled && !planEnded(a)).map((/** @type {any} */ a) => nameText(a.name));
   if (picked.length) head.push(paint.cyan(`new sessions to ${picked.join(', ')} first`));
-  else if (status.expiryRouting?.enabled) head.push(paint.cyan('spending soonest-expiring quota first'));
+  else if (status.expiryRouting?.enabled) head.push(paint.cyan(status.expiryRouting.strategy === 'pressure'
+    ? 'routing by quota left per hour' : 'spending soonest-expiring quota first'));
   if (status.server?.startedAt || status.server?.uptimeSeconds != null) head.push(paint.dim(formatServerSummary(status.server, now)));
   lines.push(head.join(sep));
 
