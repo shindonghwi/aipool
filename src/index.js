@@ -23,7 +23,7 @@ import {
 } from './identity.js';
 import { resolveAccounts, credentialsFileFor, codexEntryReadingAccount } from './resolve-accounts.js';
 import { loginCodex } from './codex-auth.js';
-import { syncAccountsFromDisk, rejectedAccountReimporter } from './sync-accounts.js';
+import { syncAccountsFromDisk, rejectedAccountReimporter, syncCodexLoginsForProbe } from './sync-accounts.js';
 import { preferRows, preferSummary, pickPreferences, standingKey } from './prefer.js';
 import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds } from './account-pairing.js';
 import { ensureAccountIds } from './account-id.js';
@@ -789,6 +789,7 @@ async function serverCommand() {
   prober = new Prober(accountManager, {
     intervalMs: (config.quotaProbeSeconds || 0) * 1000,
     profileFn: fetchProfile,
+    syncCodexLogins: () => syncCodexLoginsForProbe(config, accountManager),
   });
   // The web dashboard's one-shot probe button uses the same zero-spend action
   // as the TUI's `p` key. Assigned after construction because the hook object
@@ -949,16 +950,13 @@ async function loginCodexCommand() {
       ...(creds.subscriptionActiveUntil && { subscriptionActiveUntil: creds.subscriptionActiveUntil }),
     };
 
-    // Identity for a Codex account is its ChatGPT account id; fall back to the
-    // display name when upstream did not supply one.
-    const idx = config.accounts.findIndex(a => (
-      a.provider === 'codex' && (
-        (account.accountId && a.accountId === account.accountId) || a.name === account.name
-      )
-    ));
+    // A file-backed entry can have the same display name, or even a stale
+    // token beside importFrom. Its current ChatGPT id lives in the file.
+    const idx = config.accounts.findIndex(a =>
+      a.provider === 'codex' && !credentialsFileFor(a) && sameIdentity(a, account));
     if (idx >= 0) {
       const prev = config.accounts[idx];
-      config.accounts[idx] = { ...prev, ...account, name: prev.name };
+      config.accounts[idx] = updateAccountEntry(prev, account);
       console.log(`Updated account "${prev.name}"`);
       return;
     }
@@ -969,17 +967,17 @@ async function loginCodexCommand() {
     if (pooled) {
       saved = false;
       console.log(`"${pooled.name}" already pools this ChatGPT account, reading its login from ${credentialsFileFor(pooled)}.`);
-      console.log('Nothing was added: a second entry would be the same subscription listed twice.');
-      console.log('To renew that login, sign in with the Codex CLI: codex login');
+      console.log('Kept the file as the login source. The browser login was not saved.');
+      console.log('If the account still needs to sign in, renew that file with codex login.');
       return;
     }
     config.accounts.push(account);
     console.log(`Added account "${account.name}"${creds.planType ? ` (${creds.planType})` : ''}`);
   });
-  if (saved) {
-    console.log(`Saved to ${getConfigPath()}`);
-    await notifyRunningServer(savedConfig);
-  }
+  if (saved) console.log(`Saved to ${getConfigPath()}`);
+  // The CLI may have rotated the file since the proxy last read it, even
+  // when the pool entry itself did not change.
+  await notifyRunningServer(savedConfig);
 }
 
 async function loginCommand() {
@@ -995,7 +993,7 @@ async function loginCommand() {
     await loginOAuthCommand();
     return;
   }
-  if (args.includes('--codex')) {
+  if (args.includes('--codex') || args[1] === 'codex') {
     await loginCodexCommand();
     return;
   }
@@ -2597,6 +2595,7 @@ Commands:
   server              Start the proxy server (default; --headless to skip the TUI)
   import              Import credentials from Claude Code
   login               OAuth login via browser
+  login codex         Sign in to Codex via browser (alias for login --codex)
   login --token       OAuth login via copy/paste (no local callback; for headless/remote)
   login --api         Add an API key account
   env [--mitm|--no-mitm]

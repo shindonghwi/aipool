@@ -4,6 +4,7 @@ import { safeLine } from './safe-text.js';
 import { removedAccountIds, configIndexFor } from './account-pairing.js';
 import { ensureAccountIds } from './account-id.js';
 import { accountSwitchThreshold, accountUseCredits, accountUseCreditsUntil } from './account-manager.js';
+import { isTokenExpiringSoon } from './oauth.js';
 
 /**
  * Hand a running account the token pair read for it, unless it already holds
@@ -20,13 +21,53 @@ function adoptTokens(accountManager, mgr, cred) {
   const diskIsStaler = cred.expiresAt && mgr.expiresAt &&
     cred.expiresAt < mgr.expiresAt;
   if (!changed || diskIsStaler) return false;
-  accountManager.updateAccountTokens(mgr.index, cred);
+  // This pair is already on disk. Writing it back would copy a delegated
+  // login into the config and detach an implicit ~/.codex/auth.json entry.
+  accountManager.updateAccountTokens(mgr.index, cred, { persist: false });
   // A Codex token is scoped to one ChatGPT account and the request names that
   // account in a header, so a different login in the file needs its id too.
   if (cred.accountId) mgr.accountId = cred.accountId;
   // And the paid period that login states, which a new login may have moved.
   if (cred.subscriptionActiveUntil) mgr.subscriptionActiveUntil = cred.subscriptionActiveUntil;
   return true;
+}
+
+/**
+ * @param {Record<string, any>} memConfig
+ * @param {import('./account-manager.js').AccountManager} accountManager
+ * @param {Record<string, any>} mgr
+ */
+async function reimportLogin(memConfig, accountManager, mgr, { sameAccountOnly = false } = {}) {
+  const entry = memConfig.accounts[configIndexFor(memConfig.accounts, accountManager.accounts, mgr.index)];
+  const from = entry && credentialsFileFor(entry);
+  if (!from) return false;
+  try {
+    const creds = await importAccountCredentials(entry, from);
+    if (accountManager.accounts[mgr.index] !== mgr || mgr.disabled || !creds.accessToken) return false;
+    if (sameAccountOnly && (!mgr.accountId || !('accountId' in creds) || creds.accountId !== mgr.accountId)) return false;
+    if (mgr._deadRefreshToken && mgr._deadRefreshToken === (creds.refreshToken || mgr.refreshToken)) return false;
+    if (!adoptTokens(accountManager, mgr, creds)) return false;
+    console.log(`[AIPool] Account "${safeLine(mgr.name, 64)}" picked up a new login from ${from}`);
+    return true;
+  } catch (/** @type {any} */ err) {
+    console.error(`[AIPool] Re-import failed for "${safeLine(mgr.name, 64)}": ${err.message}`);
+    return false;
+  }
+}
+
+/**
+ * The Codex CLI may already have rotated an expiring token. Check before a
+ * probe spends that refresh token again or skips an earlier rejection. A
+ * status read must not switch to a different ChatGPT account in the file.
+ * @param {Record<string, any>} memConfig
+ * @param {import('./account-manager.js').AccountManager} accountManager
+ */
+export async function syncCodexLoginsForProbe(memConfig, accountManager) {
+  for (const mgr of accountManager.accounts) {
+    if (mgr.provider !== 'codex' || mgr.type !== 'oauth' || mgr.disabled || mgr.upstream) continue;
+    if (mgr.status !== 'error' && !isTokenExpiringSoon(mgr.expiresAt)) continue;
+    await reimportLogin(memConfig, accountManager, mgr, { sameAccountOnly: true });
+  }
 }
 
 /**
@@ -47,17 +88,7 @@ export async function reimportRejectedAccounts(memConfig, accountManager) {
   let revived = 0;
   for (const mgr of accountManager.accounts) {
     if (mgr.status !== 'error' || mgr.disabled || mgr.type !== 'oauth') continue;
-    const entry = memConfig.accounts[configIndexFor(memConfig.accounts, accountManager.accounts, mgr.index)];
-    const from = entry && credentialsFileFor(entry);
-    if (!from) continue;
-    try {
-      const creds = await importAccountCredentials(entry, from);
-      if (!creds.accessToken || !adoptTokens(accountManager, mgr, creds)) continue;
-      revived++;
-      console.log(`[AIPool] Account "${safeLine(mgr.name, 64)}" picked up a new login from ${from} — back in rotation`);
-    } catch (/** @type {any} */ err) {
-      console.error(`[AIPool] Re-import failed for "${safeLine(mgr.name, 64)}": ${err.message}`);
-    }
+    if (await reimportLogin(memConfig, accountManager, mgr)) revived++;
   }
   return revived;
 }

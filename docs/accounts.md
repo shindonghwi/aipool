@@ -92,13 +92,17 @@ OpenAI Codex 구독을 Claude 계정과 함께 풀에 넣을 수 있습니다.
 aipool login --codex     # 브라우저 로그인, 계정마다 반복
 ```
 
-브라우저를 여는 대신 URL을 출력하려면 `--no-browser`를, 계정 이름을 직접 붙이려면 `--name`을 추가합니다(기본값은 로그인한 계정의 이메일입니다).
+`aipool login codex`로도 같은 로그인을 시작할 수 있습니다. 브라우저를 여는 대신 URL을 출력하려면 `--no-browser`를, 계정 이름을 직접 붙이려면 `--name`을 추가합니다(기본값은 로그인한 계정의 이메일입니다).
 
 이미 가지고 있는 로그인을 풀에 넣거나 브라우저 없이 계정을 추가하려면, 대신 계정이 Codex CLI 자체의 자격 증명 파일을 가리키도록 합니다. 기본값은 `~/.codex/auth.json`입니다.
 
 ```json
 { "name": "me@example.com", "type": "oauth", "provider": "codex" }
 ```
+
+이미 파일에서 읽는 계정으로 `aipool login --codex`를 실행하면 AIPool은 파일 연결을 유지하고 실행 중인 프록시에 다시 읽기를 요청합니다. 브라우저에서 받은 로그인 정보는 따로 저장하지 않습니다.
+
+파일의 로그인 자체를 갱신하려면 해당 계정의 `CODEX_HOME`에서 `codex login`을 실행한 뒤 `aipool status`로 확인하세요. 사용량을 조회할 때 인증 오류가 있거나 토큰 만료가 임박한 계정은 같은 ChatGPT 계정의 새 로그인 정보가 파일에 있는지 먼저 확인합니다. `aipool status --cached`는 이 확인을 건너뜁니다.
 
 Codex CLI는 `CODEX_HOME`을 따르므로 여러 로그인을 나란히 보관해 두고 `importFrom`으로 풀에 넣을 수 있습니다.
 

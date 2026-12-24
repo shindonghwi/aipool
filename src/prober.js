@@ -34,11 +34,17 @@ export class Prober {
   // notices below are produced later still, by a reload that changes the probe
   // interval, so a captured `console.log` would put them on a terminal the
   // alternate screen has already covered.
-  constructor(accountManager, { intervalMs = 0, probeFn = fetchUsage, codexProbeFn = fetchCodexUsage, profileFn = null, backendFn = fetchBackendQuota, timeoutMs = 10_000, codexWatchMs = CODEX_WATCH_MS, log = (/** @type {string} */ line) => console.log(line) } = {}) {
+  constructor(accountManager, {
+    intervalMs = 0, probeFn = fetchUsage, codexProbeFn = fetchCodexUsage,
+    syncCodexLogins = /** @type {(() => Promise<void>) | null} */ (null),
+    profileFn = null, backendFn = fetchBackendQuota, timeoutMs = 10_000,
+    codexWatchMs = CODEX_WATCH_MS, log = (/** @type {string} */ line) => console.log(line),
+  } = {}) {
     this.am = accountManager;
     this.intervalMs = clampInterval(intervalMs);
     this.probeFn = probeFn;
     this.codexProbeFn = codexProbeFn;
+    this.syncCodexLogins = syncCodexLogins;
     this.profileFn = profileFn;
     this.backendFn = backendFn;
     this.timeoutMs = timeoutMs;
@@ -125,6 +131,8 @@ export class Prober {
     this.lastRunStartedAt = Date.now();
     this.nextRunAt = this.intervalMs > 0 ? this.lastRunStartedAt + this.intervalMs : null;
     try {
+      // A CLI re-login can lift the rejected-token guard in _probeable.
+      if (this.syncCodexLogins) await this.syncCodexLogins();
       const accounts = this.am.accounts.filter(account =>
         this._probeable(account) && (this._isProbeTarget(account) || this._isCodexProbeTarget(account) || this._isBackendTarget(account)));
       await Promise.all(accounts.map(account => this.probeAccount(account)));

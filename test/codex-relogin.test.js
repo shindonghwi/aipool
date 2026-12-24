@@ -5,9 +5,10 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
+import { Prober } from '../src/prober.js';
 import { createProxyServer } from '../src/server.js';
 import { resolveAccounts } from '../src/resolve-accounts.js';
-import { syncAccountsFromDisk, reimportRejectedAccounts, rejectedAccountReimporter } from '../src/sync-accounts.js';
+import { syncAccountsFromDisk, reimportRejectedAccounts, rejectedAccountReimporter, syncCodexLoginsForProbe } from '../src/sync-accounts.js';
 
 // Signing in to the Codex CLI again writes the new login to its auth.json, and
 // an account that reads its credential from that file (`importFrom`) is meant
@@ -94,6 +95,56 @@ test('a rejected account comes back once its file holds a new login', async (t) 
   assert.equal(await reimportRejectedAccounts(config, am), 1);
   assert.equal(account.credential, fresh);
   assert.equal(account.status, 'active');
+});
+
+test('a quota probe recovers a rejected CLI login even with another Codex account available', async t => {
+  const path = join(await withTmp(t), 'auth.json');
+  const old = accessToken('old', Date.now() + DAY);
+  await writeLogin(path, { access: old, refresh: 'rt-old' });
+  const { config, am, account } = await startedOn(path);
+  am.addAccount({ id: 'e2', name: 'other', type: 'oauth', provider: 'codex', accountId: 'acct-2', accessToken: 'other' });
+  let writes = 0;
+  am.onTokenRefresh(() => { writes++; });
+  account.status = 'error';
+  account._deadRefreshToken = 'rt-old';
+  const seen = [];
+  const prober = new Prober(am, {
+    syncCodexLogins: () => syncCodexLoginsForProbe(config, am),
+    codexProbeFn: async a => { seen.push(a.credential); return {}; },
+  });
+  await prober.probeAll();
+  assert.deepEqual(seen.splice(0), ['other'], 'the rejected login stays out');
+
+  const fresh = accessToken('new', Date.now() + 10 * DAY);
+  await writeLogin(path, { access: fresh, refresh: 'rt-new', accountId: 'acct-2' });
+  await prober.probeAll();
+  assert.deepEqual(seen.splice(0), ['other'], 'a status check must not switch the row to a different account');
+  assert.equal(account.status, 'error');
+
+  await writeLogin(path, { access: fresh, refresh: 'rt-new' });
+  await prober.probeAll();
+  assert.deepEqual(seen, [fresh, 'other']);
+  assert.equal(account.status, 'active');
+  assert.equal(prober.getStatus().accounts[0].status, 'ok');
+  assert.equal(writes, 0, 'reading the CLI login must not copy it to the pool config');
+});
+
+test('a probe uses a rotated CLI login before trying to refresh the expired one', async t => {
+  const path = join(await withTmp(t), 'auth.json');
+  await writeLogin(path, { access: accessToken('expired', Date.now() - DAY), refresh: 'rt-used' });
+  const { config, am } = await startedOn(path);
+  let refreshes = 0;
+  am._codexRefreshFn = async () => { refreshes++; throw new Error('spent refresh token'); };
+  const fresh = accessToken('rotated', Date.now() + 10 * DAY);
+  await writeLogin(path, { access: fresh, refresh: 'rt-rotated' });
+  const seen = [];
+  const prober = new Prober(am, {
+    syncCodexLogins: () => syncCodexLoginsForProbe(config, am),
+    codexProbeFn: async a => { seen.push(a.credential); return {}; },
+  });
+  await prober.probeAll();
+  assert.equal(refreshes, 0);
+  assert.deepEqual(seen, [fresh]);
 });
 
 test('only a rejected account that delegates to a file is re-read', async (t) => {

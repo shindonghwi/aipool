@@ -4339,7 +4339,7 @@ export class AccountManager {
    * @param {number} accountIndex
    * @param {{ accessToken?: string, refreshToken?: string, expiresAt?: number }} tokens
    */
-  updateAccountTokens(accountIndex, { accessToken, refreshToken, expiresAt }) {
+  updateAccountTokens(accountIndex, { accessToken, refreshToken, expiresAt }, { persist = true } = {}) {
     const account = this.accounts[accountIndex];
     if (!account || account.type !== 'oauth') return;
 
@@ -4348,6 +4348,7 @@ export class AccountManager {
     account.expiresAt = expiresAt;
     if (account.status === 'error') account.status = 'active';
     console.log(`[AIPool] Updated tokens for account "${safeLine(account.name, 64)}"`);
+    if (!persist) return;
     this._onTokenRefresh?.(accountIndex, {
       accessToken,
       refreshToken: account.refreshToken,
